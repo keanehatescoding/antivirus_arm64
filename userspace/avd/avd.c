@@ -418,12 +418,28 @@ struct scan_task {
 
 static struct scan_task *queue_head, *queue_tail;
 static size_t queue_len;
+/* High-water mark of queue_len, reported via STATUS (#103) as the
+ * pending-scan backlog signal - a second clock read per scan to sum
+ * real latency isn't worth the hot-path cost, and a growing backlog is
+ * the overload an operator actually needs to see. Guarded by queue_lock
+ * (updated only on the producer side, where queue_len is already held). */
+static size_t scan_queue_peak;
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t queue_not_empty = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t queue_not_full = PTHREAD_COND_INITIALIZER;
 static bool shutting_down;
 
 static time_t start_time;
+
+/* Aggregate scan-outcome counters, reported via STATUS (#103) rather
+ * than per-event (a busy daemon would log a line per scan). Written
+ * from every scan worker thread in perform_scan(), so guarded by their
+ * own lock - kept separate from queue_lock so the tally never contends
+ * with the queue's hot producer/consumer sections. */
+static pthread_mutex_t scan_metrics_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long scan_total;
+static unsigned long scan_malicious;
+static unsigned long scan_no_verdict;
 
 /* One completed scan, kernel-triggered or on-demand (via the control
  * socket's SCAN command - see cmd_scan()). Written by
@@ -3623,6 +3639,17 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
   scan_dispatch(fd, path, sha256_hex, pid, on_demand, deadline, out,
                 &owner_uid);
 
+  /* Tally the outcome for STATUS (#103). unavailable reflects a scan
+   * that produced no verdict (worker failure, or none free in time),
+   * which is exactly the case callers may downgrade to UNAVAILABLE. */
+  pthread_mutex_lock(&scan_metrics_lock);
+  scan_total++;
+  if (out->unavailable)
+    scan_no_verdict++;
+  else if (out->verdict == AV_VERDICT_MALICIOUS)
+    scan_malicious++;
+  pthread_mutex_unlock(&scan_metrics_lock);
+
   if (out->verdict == AV_VERDICT_MALICIOUS)
     quarantine_file(fd, path, out->rule_name, out->sha256_hex);
 
@@ -3864,6 +3891,8 @@ static bool enqueue_scan_task(uint64_t reqid, uint32_t pid,
     queue_head = task;
   queue_tail = task;
   queue_len++;
+  if (queue_len > scan_queue_peak)
+    scan_queue_peak = queue_len;
   pthread_cond_signal(&queue_not_empty);
   pthread_mutex_unlock(&queue_lock);
 
@@ -4801,20 +4830,23 @@ static int quarantine_id_valid(const char *id) {
 }
 
 static void cmd_status(int fd) {
-  /* 512: ten fields, four of them unsigned-long counters (up to 20
-   * digits each) - 256 still fit today but with no headroom worth
-   * trusting; snprintf() would silently truncate the tail. */
+  /* 512: fourteen fields, six of them unsigned-long/size_t counters
+   * (up to 20 digits each) - 256 still fit today but with no headroom
+   * worth trusting; snprintf() would silently truncate the tail. */
   char row[512];
-  size_t qlen;
+  size_t qlen, qpeak;
   /* Snapshot under fanexec_stats_lock (see the counters' comment):
    * STATUS must never report a torn mix of responder-thread updates.
    * Appended after scan_threads, so field indices 0-5 are byte-stable
-   * for existing parsers - the GUI's status() accepts both the 6-field
-   * row (older avd) and this 10-field row. */
+   * for existing parsers - the GUI's status() accepts the 6-field
+   * (older avd), 10-field (+ fanotify) and 14-field (+ scan metrics)
+   * rows. */
   unsigned long fan_allowed, fan_denied, fan_undecided, fan_overflows;
+  unsigned long m_total, m_malicious, m_unavailable;
 
   pthread_mutex_lock(&queue_lock);
   qlen = queue_len;
+  qpeak = scan_queue_peak;
   pthread_mutex_unlock(&queue_lock);
 
   pthread_mutex_lock(&fanexec_stats_lock);
@@ -4824,12 +4856,20 @@ static void cmd_status(int fd) {
   fan_overflows = fanexec_overflows;
   pthread_mutex_unlock(&fanexec_stats_lock);
 
+  pthread_mutex_lock(&scan_metrics_lock);
+  m_total = scan_total;
+  m_malicious = scan_malicious;
+  m_unavailable = scan_no_verdict;
+  pthread_mutex_unlock(&scan_metrics_lock);
+
   write_all(fd, "OK\n", 3);
   write_all(fd, "COUNT 1\n", 8);
-  snprintf(row, sizeof(row), "%ld\t%d\t%zu\t%zu\t%zu\t%d\t%lu\t%lu\t%lu\t%lu\n",
+  snprintf(row, sizeof(row),
+           "%ld\t%d\t%zu\t%zu\t%zu\t%d\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%zu\n",
            (long)(time(NULL) - start_time), compiled_rules ? 1 : 0,
            fuzzy_corpus_count, tlsh_corpus_count, qlen, avd_scan_threads,
-           fan_allowed, fan_denied, fan_undecided, fan_overflows);
+           fan_allowed, fan_denied, fan_undecided, fan_overflows,
+           m_total, m_malicious, m_unavailable, qpeak);
   write_all(fd, row, strlen(row));
   write_all(fd, "END\n", 4);
 }

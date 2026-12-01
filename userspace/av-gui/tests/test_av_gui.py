@@ -263,6 +263,17 @@ class StatusRowTest(unittest.TestCase):
         self.assertEqual(st["fanexec_undecided"], 0)
         self.assertEqual(st["fanexec_overflows"], 0)
 
+    def test_fourteen_field_row(self):
+        st = self._with_response(
+            "OK\nCOUNT 1\n100\t1\t2\t3\t0\t4\t50\t1\t0\t0\t7\t3\t2\t5\nEND\n"
+        )
+        self.assertEqual(st["scan_threads"], 4)
+        self.assertEqual(st["fanexec_overflows"], 0)
+        self.assertEqual(st["scan_total"], 7)
+        self.assertEqual(st["scan_malicious"], 3)
+        self.assertEqual(st["scan_unavailable"], 2)
+        self.assertEqual(st["scan_queue_peak"], 5)
+
     def test_wrong_field_count_rejected(self):
         with self.assertRaises(avd_client.AvdError):
             self._with_response("OK\nCOUNT 1\n100\t1\t2\nEND\n")

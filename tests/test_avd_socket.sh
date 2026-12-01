@@ -164,12 +164,13 @@ if command -v socat >/dev/null 2>&1; then
     else
         fail "STATUS response malformed: $STATUS_RESP"
     fi
-    # 10 tab fields: the 6 base STATUS fields plus the 4 fanotify
-    # exec-gate counters appended by #64 item 4 (allowed/denied/
-    # undecided/overflows). The row is line 3 of OK/COUNT/row/END.
+    # 14 tab fields: the 6 base STATUS fields, the 4 fanotify exec-gate
+    # counters (#64 item 4: allowed/denied/undecided/overflows), and the
+    # 4 aggregate scan metrics (#103: total/malicious/unavailable/
+    # queue-peak). The row is line 3 of OK/COUNT/row/END.
     STATUS_ROW="$(echo "$STATUS_RESP" | awk 'NR==3')"
-    if [ "$(echo "$STATUS_ROW" | awk -F'\t' '{print NF}')" = "10" ]; then
-        pass "STATUS row carries 10 fields (6 base + 4 fanotify counters)"
+    if [ "$(echo "$STATUS_ROW" | awk -F'\t' '{print NF}')" = "14" ]; then
+        pass "STATUS row carries 14 fields (6 base + 4 fanotify + 4 scan metrics)"
     else
         fail "STATUS row field count wrong: $STATUS_ROW"
     fi
