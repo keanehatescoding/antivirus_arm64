@@ -14,7 +14,7 @@ _ROWS = [
     "signatures", "trusted binaries", "protected paths",
     "daemon-unavailable policy",
     "scans total", "scans malicious", "scans unavailable",
-    "peak scan queue",
+    "peak scan queue", "scan latency sum (ms)", "scan latency max (ms)",
 ]
 
 # Row-index slices for the two independent data sources, so a failure in
@@ -73,6 +73,10 @@ class Page:
             self._set("scans malicious", st.get("scan_malicious", "-"))
             self._set("scans unavailable", st.get("scan_unavailable", "-"))
             self._set("peak scan queue", st.get("scan_queue_peak", "-"))
+            self._set("scan latency sum (ms)",
+                      st.get("scan_latency_sum_ms", "-"))
+            self._set("scan latency max (ms)",
+                      st.get("scan_latency_max_ms", "-"))
         except avd_client.AvdError as exc:
             self._set("avd status", "unreachable")
             for key in _AVD_STATUS_ROWS:

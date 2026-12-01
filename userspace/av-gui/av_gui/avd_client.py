@@ -167,9 +167,9 @@ def status():
     on daemons new enough to report them - fanexec_allowed,
     fanexec_denied, fanexec_undecided, fanexec_overflows, and the scan
     metrics scan_total, scan_malicious, scan_unavailable,
-    scan_queue_peak (all int).
+    scan_queue_peak, scan_latency_sum_ms, scan_latency_max_ms (all int).
     Accepts the 6-field row (older avd), the 10-field row (+ fanotify
-    counters) and the 14-field row (+ scan metrics): every field was
+    counters) and the 16-field row (+ scan metrics): every field was
     appended, never inserted, so positional parsing of the first six is
     stable regardless of the daemon's vintage."""
     rows = _parse_rows(_request("STATUS"))
@@ -186,6 +186,7 @@ def status():
     metric_keys = [
         "scan_total", "scan_malicious",
         "scan_unavailable", "scan_queue_peak",
+        "scan_latency_sum_ms", "scan_latency_max_ms",
     ]
     fields = rows[0]
     if len(fields) == len(base_keys):
