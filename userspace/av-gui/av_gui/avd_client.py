@@ -165,10 +165,13 @@ def status():
     """Returns a dict: uptime_secs, rules_loaded, fuzzy_corpus_count,
     tlsh_corpus_count, scan_queue_len, scan_threads (all int), plus -
     on daemons new enough to report them - fanexec_allowed,
-    fanexec_denied, fanexec_undecided, fanexec_overflows (all int).
-    Accepts both the 6-field row (older avd) and the 10-field row:
-    the fanotify fields were appended, never inserted, so positional
-    parsing of the first six is stable either way."""
+    fanexec_denied, fanexec_undecided, fanexec_overflows, and the scan
+    metrics scan_total, scan_malicious, scan_unavailable,
+    scan_queue_peak, scan_latency_sum_ms, scan_latency_max_ms (all int).
+    Accepts the 6-field row (older avd), the 10-field row (+ fanotify
+    counters) and the 16-field row (+ scan metrics): every field was
+    appended, never inserted, so positional parsing of the first six is
+    stable regardless of the daemon's vintage."""
     rows = _parse_rows(_request("STATUS"))
     if len(rows) != 1:
         raise AvdError(f"STATUS returned {len(rows)} row(s), expected 1")
@@ -180,15 +183,24 @@ def status():
         "fanexec_allowed", "fanexec_denied",
         "fanexec_undecided", "fanexec_overflows",
     ]
+    metric_keys = [
+        "scan_total", "scan_malicious",
+        "scan_unavailable", "scan_queue_peak",
+        "scan_latency_sum_ms", "scan_latency_max_ms",
+    ]
     fields = rows[0]
     if len(fields) == len(base_keys):
         keys = base_keys
     elif len(fields) == len(base_keys) + len(fan_keys):
         keys = base_keys + fan_keys
+    elif len(fields) == len(base_keys) + len(fan_keys) + len(metric_keys):
+        keys = base_keys + fan_keys + metric_keys
     else:
         raise AvdError(
-            f"malformed STATUS row: expected {len(base_keys)} or "
-            f"{len(base_keys) + len(fan_keys)} fields, got {len(fields)}"
+            f"malformed STATUS row: expected {len(base_keys)}, "
+            f"{len(base_keys) + len(fan_keys)} or "
+            f"{len(base_keys) + len(fan_keys) + len(metric_keys)} fields, "
+            f"got {len(fields)}"
         )
     try:
         values = [int(v) for v in fields]

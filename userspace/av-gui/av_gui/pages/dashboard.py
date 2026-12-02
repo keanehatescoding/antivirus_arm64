@@ -13,7 +13,15 @@ _ROWS = [
     "fanotify overflows",
     "signatures", "trusted binaries", "protected paths",
     "daemon-unavailable policy",
+    "scans total", "scans malicious", "scans unavailable",
+    "peak scan queue", "scan latency sum (ms)", "scan latency max (ms)",
 ]
+
+# Row-index slices for the two independent data sources, so a failure in
+# one resets only its own rows (the scan-metric rows are appended after
+# the procfs rows and belong to the avd source).
+_AVD_STATUS_ROWS = _ROWS[1:8] + _ROWS[12:]
+_PROCFS_ROWS = _ROWS[8:12]
 
 
 class Page:
@@ -57,13 +65,21 @@ class Page:
             self._set("TLSH corpus entries", st["tlsh_corpus_count"])
             self._set("scan queue depth", st["scan_queue_len"])
             self._set("scan worker threads", st["scan_threads"])
-            # .get(): older daemons answer a 6-field STATUS with no
-            # fanotify counters - show "-" rather than failing the
+            # .get(): older daemons answer a 6- or 10-field STATUS with
+            # no scan-metric counters - show "-" rather than failing the
             # whole refresh against them.
             self._set("fanotify overflows", st.get("fanexec_overflows", "-"))
+            self._set("scans total", st.get("scan_total", "-"))
+            self._set("scans malicious", st.get("scan_malicious", "-"))
+            self._set("scans unavailable", st.get("scan_unavailable", "-"))
+            self._set("peak scan queue", st.get("scan_queue_peak", "-"))
+            self._set("scan latency sum (ms)",
+                      st.get("scan_latency_sum_ms", "-"))
+            self._set("scan latency max (ms)",
+                      st.get("scan_latency_max_ms", "-"))
         except avd_client.AvdError as exc:
             self._set("avd status", "unreachable")
-            for key in _ROWS[1:8]:
+            for key in _AVD_STATUS_ROWS:
                 self._set(key, "-")
             errors.append(path_validation.for_display(f"avd: {exc}"))
 
@@ -77,7 +93,7 @@ class Page:
                 path_validation.for_display(state["policy"] or "-"),
             )
         except procfs_client.ProcfsError as exc:
-            for key in _ROWS[8:]:
+            for key in _PROCFS_ROWS:
                 self._set(key, "-")
             errors.append(path_validation.for_display(f"avctl: {exc}"))
 
