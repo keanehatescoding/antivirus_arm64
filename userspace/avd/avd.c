@@ -2215,8 +2215,16 @@ static int scan_yara_timeout_secs(void) {
     return avd_scan_timeout_secs;
 
   clock_gettime(CLOCK_MONOTONIC, &now);
-  left_ms = (long)(scanproc_child_deadline.tv_sec - now.tv_sec) * 1000L +
-            (scanproc_child_deadline.tv_nsec - now.tv_nsec) / 1000000L;
+  /* Normalize the subtraction, then convert once (see perform_scan()):
+   * a raw nanosecond difference can be negative across a second
+   * boundary, and integer division truncates toward zero, inflating
+   * the remaining time. */
+  left_ms = (long)(((long long)scanproc_child_deadline.tv_sec *
+                        1000000000LL +
+                    (long long)scanproc_child_deadline.tv_nsec -
+                    ((long long)now.tv_sec * 1000000000LL +
+                     (long long)now.tv_nsec)) /
+                   1000000LL);
   secs = (left_ms - AVD_SCANPROC_REPLY_MARGIN_MS + 999) / 1000;
   if (secs < 1)
     secs = 1;
@@ -3646,8 +3654,15 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
                 &owner_uid);
 
   if (have_t0 && clock_gettime(CLOCK_MONOTONIC, &t1) == 0) {
-    long long d = (long long)(t1.tv_sec - t0.tv_sec) * 1000 +
-                  (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    /* Normalize the subtraction, then convert once: a raw nanosecond
+     * difference can be negative across a second boundary, and integer
+     * division truncates toward zero, inflating the elapsed time. Fold
+     * both fields into one nanosecond count, subtract once, convert
+     * once. */
+    long long d =
+        ((long long)t1.tv_sec * 1000000000LL + (long long)t1.tv_nsec -
+         ((long long)t0.tv_sec * 1000000000LL + (long long)t0.tv_nsec)) /
+        1000000LL;
     lat_ms = d > 0 ? (unsigned long)d : 0;
   }
 
