@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# tests/run_all.sh - builds everything and runs all fourteen suites below.
+# tests/run_all.sh - builds everything and runs all sixteen suites below.
 # Used by .githooks/pre-push, and safe to run manually any time:
 #   tests/run_all.sh
 #
@@ -69,6 +69,20 @@ echo "### test_sensitive_proc.sh (static checks pinning the #85/#86 fixes) ###"
 # Same no-root-needed reasoning as test_regression_10_14.sh above -
 # pure source-level greps, no module, no VM.
 "$REPO_ROOT/tests/test_sensitive_proc.sh" || FAIL=1
+
+echo
+echo "### test_wire_escape.sh (control-protocol percent-escaping, #59/#64) ###"
+# Pure userspace, no root, no module, no VM: builds a small C harness
+# around userspace/avd/wire_escape.h and pins the GUI's Python mirror
+# decoder (avd_client.unescape_field) against the same vectors, so the
+# two implementations cannot drift apart silently.
+"$REPO_ROOT/tests/test_wire_escape.sh" || FAIL=1
+
+echo
+echo "### test_hardening_63_64.sh (static checks pinning the #63/#64 fixes) ###"
+# Same no-root-needed reasoning as test_regression_10_14.sh above - pure
+# source-level greps, no module, no VM.
+"$REPO_ROOT/tests/test_hardening_63_64.sh" || FAIL=1
 
 echo
 echo "### test_avd_client.py (GUI avd_client trickle-timeout, #79) ###"
