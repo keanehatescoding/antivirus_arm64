@@ -111,9 +111,9 @@ cover.
 tests/run_all.sh
 ```
 
-Runs sixteen suites in a fixed order: the eleven that need neither root
+Runs seventeen suites in a fixed order: the twelve that need neither root
 nor a loaded module first (including the Python 3 avd_client,
-procfs_client, incremental-build, and quarantine-unlink regressions,
+procfs_client, av_gui, incremental-build, and quarantine-unlink regressions,
 the wire-escape round-trips, and the #63/#64 hardening greps),
 then the exec gate, then the ones that insmod `av.ko`.
 On a non-aarch64 host the module-dependent ones skip loudly and

@@ -4,7 +4,9 @@ Runs without root, GTK, or avd: pure unit tests over path_validation and
 avctl_path. The Gtk.Label(surrogate) crash is covered at the codec level
 (test_for_display_is_gtk_safe asserts the sanitized form is strict-UTF-8
 encodable, which is exactly what Gtk's marshaller requires); an optional
-live-GTK test runs only when PyGObject is importable.
+live-GTK test runs only when PyGObject is importable AND a GTK display is
+available (creating a widget without one segfaults inside libgtk rather
+than raising - see test_gtk_accepts_sanitized).
 
 Run with: python3 -m unittest discover -s userspace/av-gui/tests -v
 """
@@ -125,14 +127,33 @@ class ForDisplayTest(unittest.TestCase):
         self.assertIn("\\x80", shown)
 
     def test_gtk_accepts_sanitized(self):
-        """Live GTK check when PyGObject is available, else skipped."""
+        """Live GTK check when PyGObject and a display are available.
+
+        Importability alone is not enough: constructing a Gtk widget
+        without a display segfaults inside libgtk (SIGSEGV in
+        gtk_label_new, verified headless) rather than raising a Python
+        exception, which kills the whole test process instead of
+        skipping one test. Gtk.init_check() alone does not prevent
+        that on GTK4 - it returns True with no display configured
+        (verified headless: DISPLAY/WAYLAND_DISPLAY unset), while
+        Gdk.Display.get_default() stays None until a display actually
+        opens. So initialize, then skip unless a default display
+        exists. The codec-level tests above still cover the
+        sanitization itself everywhere.
+        """
         try:
             import gi
 
             gi.require_version("Gtk", "4.0")
-            from gi.repository import Gtk
+            gi.require_version("Gdk", "4.0")
+            from gi.repository import Gdk, Gtk
         except (ImportError, ValueError) as exc:
             self.skipTest(f"PyGObject unavailable: {exc}")
+        init_check = getattr(Gtk, "init_check", None)
+        if init_check is not None and not init_check():
+            self.skipTest("no GTK display available")
+        if Gdk.Display.get_default() is None:
+            self.skipTest("no GTK display available")
         bad = b"/tmp/\x80".decode("utf-8", errors="surrogateescape")
         Gtk.Label(label=path_validation.for_display(bad))  # must not raise
 
