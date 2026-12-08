@@ -24,7 +24,8 @@ SAN     := -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined
 CFLAGS  ?= -g -O1 -fno-omit-frame-pointer
 AVD_DIR := ../../userspace/avd
 
-PC_CFLAGS := $(shell $(PKG_CONFIG) --cflags libnl-genl-3.0 yara 2>/dev/null)
+PC_CFLAGS := $(shell $(PKG_CONFIG) --cflags libnl-genl-3.0 yara 2>/dev/null) \
+             $(shell $(PKG_CONFIG) --cflags fuzzy 2>/dev/null)
 PC_LIBS   := $(shell $(PKG_CONFIG) --libs libnl-genl-3.0 yara 2>/dev/null) \
              $(shell $(PKG_CONFIG) --libs fuzzy 2>/dev/null || echo -lfuzzy) -lpthread
 
