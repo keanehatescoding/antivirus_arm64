@@ -113,7 +113,7 @@ jobs:
           # the key itself, so later helper/key changes invalidate the
           # cache instead of reusing a tree built under a previous
           # policy (same as qemu-boot's hashFiles).
-          key: kernel-tree-v9-${{ matrix.kernel_version }}-${{ matrix.toolchain }}-${{
+          key: kernel-tree-v10-${{ matrix.kernel_version }}-${{ matrix.toolchain }}-${{
             hashFiles('.github/scripts/verify-kernel-tarball.sh',
               '.github/scripts/kernel-autosigner.asc') }}
 
@@ -156,6 +156,14 @@ jobs:
           ./scripts/config --enable CONFIG_CRYPTO_SHA256
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_NET
+          # CONFIG_NET=y with CONFIG_INET=n no longer links on 6.12.121 /
+          # 6.18.67: stable backported "tcp: move __reqsk_free() out of
+          # line" without that series' prep patches, so
+          # net/core/request_sock.c (built with NET) calls __reqsk_free(),
+          # which now lives in net/ipv4/inet_connection_sock.c (built only
+          # with INET) -> "undefined symbol: __reqsk_free". No real
+          # distro kernel ships INET=n anyway, so enable it.
+          ./scripts/config --enable CONFIG_INET
           # Pinned defensively, same rationale this matrix always had
           # (see git history): lib/Kconfig.debug's FRAME_WARN default
           # is "2048 if 64BIT" - should already resolve correctly given
