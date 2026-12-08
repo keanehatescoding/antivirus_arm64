@@ -46,3 +46,13 @@ packaging/appimage/*.AppImage
 /build-dir/
 /repo/
 /*.flatpak
+
+# libFuzzer build output and working corpus (tests/fuzz/)
+tests/fuzz/fuzz_control_parse
+tests/fuzz/fuzz_control_line
+tests/fuzz/fuzz_netlink_msg
+tests/fuzz/work/
+tests/fuzz/crash-*
+tests/fuzz/leak-*
+tests/fuzz/timeout-*
+tests/fuzz/oom-*

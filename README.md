@@ -111,10 +111,11 @@ cover.
 tests/run_all.sh
 ```
 
-Runs seventeen suites in a fixed order: the twelve that need neither root
+Runs eighteen suites in a fixed order: the thirteen that need neither root
 nor a loaded module first (including the Python 3 avd_client,
 procfs_client, av_gui, incremental-build, and quarantine-unlink regressions,
-the wire-escape round-trips, and the #63/#64 hardening greps),
+the wire-escape round-trips, the #63/#64 hardening greps, and the fuzz
+corpus replay),
 then the exec gate, then the ones that insmod `av.ko`.
 On a non-aarch64 host the module-dependent ones skip loudly and
 `test_detection.sh` cross-compiles and QEMU-boot-tests instead. Two scripts
@@ -126,10 +127,30 @@ heuristics, quarantine/TOCTOU). The EICAR antivirus test file — a standard,
 harmless 68-byte string every real AV vendor uses for exactly this purpose —
 is used throughout instead of real malware.
 
+### Fuzzing
+
+`tests/fuzz/` holds libFuzzer targets for avd's externally reachable
+parsers: the control-socket line reader and argument checks
+(`userspace/avd/control_parse.h`), the control-socket dispatcher, and the
+netlink `SCAN_REQUEST` receive callback. Each one checks the parser's
+documented contract, not just "no crash", under ASan+UBSan. It needs clang
+with the libFuzzer runtime (`apt install clang libclang-rt-dev` /
+`pacman -S clang compiler-rt`) plus avd's own build dependencies.
+
+```bash
+make -C tests/fuzz replay        # run the checked-in corpora once (seconds)
+make -C tests/fuzz run SECS=60   # fuzz each target for 60 seconds
+```
+
+If a run finds a crash, commit the input libFuzzer prints under
+`tests/fuzz/corpus/<target>/` together with the fix, so the replay check
+guards against it from then on.
+
 ## CI
 
-Eight workflows, four of them tiers that run on every PR and on each push to `master`:
-shellcheck/cppcheck/yamllint/actionlint lint, a compile matrix (gcc/clang × 3 kernel
+Nine workflows, five of them tiers that run on every PR and on each push to `master`:
+shellcheck/cppcheck/yamllint/actionlint lint, a fuzz-corpus replay under ASan+UBSan (fuzzed for
+longer weekly), a compile matrix (gcc/clang × 3 kernel
 versions), a QEMU boot test with real runtime detection, and a packaging
 build (deb/Arch/Fedora). The rest: a weekly kernel-matrix refresh, tagged
 releases, and two Claude Code integrations. Everything module-related runs
