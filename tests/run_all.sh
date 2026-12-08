@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# tests/run_all.sh - builds everything and runs all sixteen suites below.
+# tests/run_all.sh - builds everything and runs all seventeen suites below.
 # Used by .githooks/pre-push, and safe to run manually any time:
 #   tests/run_all.sh
 #
@@ -97,6 +97,20 @@ echo "### test_procfs_client.py (GUI procfs_client filename mangling, #80) ###"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_ROOT/userspace/av-gui" \
     python3 -m unittest discover -s "$REPO_ROOT/userspace/av-gui/tests" \
     -p test_procfs_client.py || FAIL=1
+
+echo
+echo "### test_av_gui.py (GUI path_validation/avctl_path/STATUS-row parsing) ###"
+# Pure Python, unit-only (mocked avd responses): path canonicalization,
+# the pkexec avctl allowlist, percent-unescaping, and the 6/10/16-field
+# STATUS rows. The one live-GTK test skips itself when no display is
+# available - creating a Gtk widget headless segfaults in libgtk rather
+# than raising, so it cannot be run unconditionally on a headless host.
+# Wired in explicitly (not via bare discover) for the same reason the
+# two suites above use -p filters: this file must not silently lose
+# its non-GTK coverage just because it also contains a live-GTK test.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_ROOT/userspace/av-gui" \
+    python3 -m unittest discover -s "$REPO_ROOT/userspace/av-gui/tests" \
+    -p test_av_gui.py || FAIL=1
 
 echo
 echo "### test_build_dependencies.py (Make dry-run wire_escape.h deps, #81) ###"
