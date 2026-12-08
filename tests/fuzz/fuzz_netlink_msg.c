@@ -50,6 +50,7 @@
 #include "avd.c"
 #undef main
 
+#include <sanitizer/asan_interface.h>
 #include <stdlib.h>
 
 static FILE *diag;
@@ -180,6 +181,7 @@ static size_t deliver(const uint8_t *raw, size_t size, unsigned flags,
   struct sockaddr_nl src;
   struct scan_task *tasks;
   size_t queued = 0;
+  size_t pad;
   int rc;
 
   if (!copy)
@@ -191,6 +193,12 @@ static size_t deliver(const uint8_t *raw, size_t size, unsigned flags,
     free(copy);
     return 0;
   }
+  /* nlmsg_convert() copies into a buffer libnl sizes itself (rounded up
+   * with NLMSG_ALIGN(), at least one nlmsghdr), and msg_handler() reads
+   * that buffer, not `copy`. Poison everything past the real message so
+   * ASan still catches a read one byte beyond it. */
+  pad = nlmsg_get_max_size(msg) > size ? nlmsg_get_max_size(msg) - size : 0;
+  ASAN_POISON_MEMORY_REGION((char *)nlmsg_hdr(msg) + size, pad);
   memset(&src, 0, sizeof(src));
   src.nl_family = AF_NETLINK;
   src.nl_pid = (flags & F_FROM_KERNEL) ? 0 : (foreign_portid ? foreign_portid : 1);
@@ -207,6 +215,7 @@ static size_t deliver(const uint8_t *raw, size_t size, unsigned flags,
     check_task(tasks, nlmsg_hdr(msg), flags);
 
   free_tasks(tasks);
+  ASAN_UNPOISON_MEMORY_REGION((char *)nlmsg_hdr(msg) + size, pad);
   nlmsg_free(msg);
   free(copy);
   return queued;

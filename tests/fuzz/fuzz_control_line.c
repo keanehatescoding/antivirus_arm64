@@ -330,6 +330,13 @@ static void check_root_reply(const char *arg, const char *id, bool seeded,
   check_framing();
   if (!quarantine_id_valid(arg))
     REQUIRE(!strcmp(reply, "ERR invalid id\n"));
+  else if (strlen(qdir_path) + 1 + strlen(arg) +
+               (is_restore ? sizeof(".quarantined.meta")
+                           : sizeof(".quarantined")) > PATH_MAX)
+    /* The full path the handler builds ("<qdir>/<id>.quarantined", plus
+     * ".meta" for RESTORE) does not fit PATH_MAX, so the syscall fails
+     * with ENAMETOOLONG. Only reachable with a very long TMPDIR. */
+    REQUIRE(starts(reply, "ERR "));
   else if (strlen(arg) + sizeof(".quarantined.meta") > NAME_MAX) {
     /* The metadata name no longer fits one path component, so RESTORE
      * cannot read it. DELETE only needs "<id>.quarantined": if that fits
@@ -384,7 +391,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       PREFIX_MATCH(line, "VERDICTS RECENT ")) {
     const char *at = strstr(line, "@ID@");
 
+    /* The fixture must exist: if seeding silently failed, delete_real
+     * would keep its literal @ID@, DELETE would answer OK for a missing
+     * id, and the success-path checks would pass without running. */
     seeded = seed_entry(id, sizeof(id)) == 0;
+    if (!seeded) {
+      fprintf(stderr, "fuzz_control_line: could not seed a quarantine entry "
+                      "in %s\n", qdir_path);
+      abort();
+    }
     if (seeded && at) {
       /* Substitute the real id for the first @ID@ token. */
       int n = snprintf(expanded, sizeof(expanded), "%.*s%s%s", (int)(at - line),

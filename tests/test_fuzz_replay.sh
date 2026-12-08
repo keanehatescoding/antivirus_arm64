@@ -56,6 +56,16 @@ echo 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)
 "$PKG_CONFIG" --exists libnl-genl-3.0 yara 2>/dev/null \
     || skip "libnl-genl-3.0 and yara dev packages not found (needed to build the avd.c dispatcher target)"
 
+# libfuzzy (ssdeep) has no .pc file on every distro, so probe the header
+# and the library directly - the same fallback tests/fuzz/Makefile uses.
+printf '#include <fuzzy.h>\nint main(void) { char h[FUZZY_MAX_RESULT]; return fuzzy_hash_buf((const unsigned char *)"x", 1, h); }\n' \
+    > "$BUILD_DIR/fuzzy_probe.c"
+# shellcheck disable=SC2046 # pkg-config output is meant to word-split
+"$CLANG" $("$PKG_CONFIG" --cflags fuzzy 2>/dev/null) "$BUILD_DIR/fuzzy_probe.c" \
+    -o "$BUILD_DIR/fuzzy_probe" \
+    $("$PKG_CONFIG" --libs fuzzy 2>/dev/null || echo -lfuzzy) >/dev/null 2>&1 \
+    || skip "libfuzzy (ssdeep) dev package not found (needed to build the avd.c targets; install libfuzzy-dev / ssdeep)"
+
 echo "building fuzz targets:"
 if ! make -C "$FUZZ_DIR" CLANG="$CLANG" all > "$BUILD_DIR/build.log" 2>&1; then
     echo "FAIL: could not build the fuzz targets:"

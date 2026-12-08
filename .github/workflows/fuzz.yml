@@ -46,6 +46,13 @@ jobs:
         # so this job can never go green by skipping.
         run: AV_FUZZ_REQUIRED=1 tests/test_fuzz_replay.sh
 
+      - name: Replay the fuzz corpora as root
+        # The runner user cannot reopen the mode-000 file that quarantine
+        # leaves behind, so the rootless pass above cannot check that a
+        # seeded QUARANTINE RESTORE actually succeeds. As root,
+        # fuzz_control_line requires that success reply.
+        run: sudo AV_FUZZ_REQUIRED=1 tests/test_fuzz_replay.sh
+
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04-arm
