@@ -235,6 +235,34 @@ it gets there.
   descriptor; quarantine and verdict history stay in the daemon. To
   avoid callers waiting for a worker, set `N` to at least the sum of
   those three (16 with the defaults).
+  - *Hardened workers: `AVD_SCAN_PROCS_HARDEN=1` (default `0`, off).*
+    Each worker drops root before it serves its first request: it becomes
+    the unprivileged user named by `AVD_SCAN_PROCS_USER` (default
+    `nobody`), loses every capability (bounding, permitted, effective,
+    inheritable), sets `NO_NEW_PRIVS`, gets `RLIMIT_CORE`/`RLIMIT_FSIZE`
+    of 0, a small `RLIMIT_NOFILE` and an `RLIMIT_DATA` of what it holds at
+    fork time plus about 1 GiB, and then installs a seccomp allowlist
+    (kill on anything else). The list is what a traced worker uses -
+    reading and `pread` on the descriptor it was handed, the allocator,
+    signal handling, `sendto`/`recvfrom`/`sendmsg`/`recvmsg` on its one
+    socket, `write` to stdout/stderr, and nothing that opens a file or
+    socket, executes, forks, signals, mounts or changes limits; `mmap` is
+    private mappings only. It is built from the build host's own syscall
+    numbers, so the aarch64 binary carries the aarch64 filter. avd refuses
+    to start if the user does not exist, if `VmData` cannot be read (so no
+    data limit could be set), if a worker does not report ready after
+    hardening, or if a self-test scan through every worker fails. The
+    self-test is a small in-memory probe: it catches a syscall the filter
+    blocks on the paths that probe reaches (read, hashing, YARA), not every
+    gap other inputs could expose on live scans - the probe is too short to
+    produce a TLSH digest, for one. Known limits: workers are still not
+    respawned, and once the last one is gone the daemon scans in-process
+    as root; a compromised worker can forge log lines on stdout/stderr
+    (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
+    writes fail, so the logs are dropped); a compromised worker can `stat`
+    paths that `nobody` may search, because the filter cannot see the path
+    given to `newfstatat`/`statx`; and the daemon itself still runs with
+    its full root capabilities.
   - *The request is bounded - with caveats.* A request has
     `AVD_SCAN_TIMEOUT_SECS` from when it arrived (kernel-triggered) or
     started (the other paths). If no worker is free by then the scan

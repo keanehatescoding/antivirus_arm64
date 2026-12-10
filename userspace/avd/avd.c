@@ -117,6 +117,9 @@
 #include "tlsh_shim.h"
 #include "wire_escape.h"
 #include "control_parse.h"
+#include "scanproc_harden.h"
+#include <pwd.h>
+#include <poll.h>
 
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000 /* glibc's plain <fcntl.h> doesn't define this
@@ -370,6 +373,9 @@ static int avd_scan_timeout_secs = SCAN_TIMEOUT_SECS;
 /* Scan worker processes - see "Scan worker processes" above scan_dispatch();
  * 0 keeps scanning in the daemon. */
 static int avd_scan_procs = 0;
+/* AVD_SCAN_PROCS_HARDEN=1: workers drop to an unprivileged uid, lose every
+ * capability and run under a seccomp allowlist (scanproc_harden.h, #102). */
+static int avd_scan_procs_harden = 0;
 
 /* nl_send_auto() touches `sock`'s internal sequence-number/port state,
  * which libnl does not guarantee is safe for concurrent callers - so
@@ -2745,6 +2751,15 @@ record:
  * bytes from the daemon-wide budget. Daemon -> worker grants what is left. */
 #define SCANPROC_MSG_GRANT_REQ 3u
 #define SCANPROC_MSG_GRANT_RESP 4u
+/* Worker -> daemon, once, after hardening succeeded and before the first
+ * request. The daemon refuses to start if a hardened worker never says it. */
+#define SCANPROC_MSG_READY 5u
+/* RLIMIT_DATA headroom above what the worker already holds at fork time
+ * (rules, corpora): the daemon-wide YARA snapshot budget plus room for
+ * fuzzy/TLSH and the allocator. */
+#define SCANPROC_DATA_HEADROOM_BYTES \
+  ((rlim_t)YARA_SNAPSHOT_BUDGET_BYTES + (rlim_t)512 * 1024 * 1024)
+#define SCANPROC_READY_TIMEOUT_MS 10000
 
 struct scanproc_req {
   uint32_t magic;
@@ -2912,7 +2927,8 @@ static void scanproc_child_notify_release(void) {
 }
 
 /* Worker main loop. Never returns. */
-static void scanproc_child_main(int sfd, pid_t parent) {
+static void scanproc_child_main(int sfd, pid_t parent,
+                                const struct sp_config *harden) {
   struct sigaction sa;
 
   /* Die with the daemon even if it is SIGKILLed; the getppid() check
@@ -2939,6 +2955,29 @@ static void scanproc_child_main(int sfd, pid_t parent) {
 
   scanproc_child_sfd = sfd;
   scanproc_child_mode = true;
+
+  if (harden) {
+    struct sp_config hc = *harden;
+    struct scanproc_resp ready;
+    int step;
+
+    hc.ipc_fd = sfd;
+    hc.parent = parent;
+    step = sp_harden(&hc);
+    if (step != 0) {
+      /* stderr is still allowed to write, but the filter is not up yet
+       * for steps < SP_STEP_SECCOMP, so say what failed. */
+      fprintf(stderr, "avd: scan worker hardening step %d failed: %s\n", step,
+              strerror(errno));
+      _exit(64 + step);
+    }
+    memset(&ready, 0, sizeof(ready));
+    ready.magic = SCANPROC_MAGIC;
+    ready.kind = SCANPROC_MSG_READY;
+    if (send(sfd, &ready, sizeof(ready), MSG_NOSIGNAL) !=
+        (ssize_t)sizeof(ready))
+      _exit(1);
+  }
 
   for (;;) {
     struct scanproc_req req;
@@ -2990,17 +3029,87 @@ static void scanproc_child_main(int sfd, pid_t parent) {
   }
 }
 
-static void scanproc_init(int want) {
+/* VmData of this process in bytes (what RLIMIT_DATA counts), 0 if unknown. */
+static rlim_t scanproc_vmdata_bytes(void) {
+  FILE *f = fopen("/proc/self/status", "r");
+  char line[128];
+  rlim_t kb = 0;
+
+  if (!f)
+    return 0;
+  while (fgets(line, sizeof(line), f))
+    if (sscanf(line, "VmData: %lu kB", (unsigned long *)&kb) == 1)
+      break;
+  fclose(f);
+  return kb * 1024;
+}
+
+/* Wait for a hardened worker's READY. 0 = ready, -1 = it died or sent
+ * something else, so the caller must not run unhardened workers. */
+static int scanproc_wait_ready(int fd) {
+  struct scanproc_resp m;
+  struct pollfd pf = {.fd = fd, .events = POLLIN};
+  int pr;
+  ssize_t n;
+
+  do {
+    pr = poll(&pf, 1, SCANPROC_READY_TIMEOUT_MS);
+  } while (pr < 0 && errno == EINTR);
+  if (pr <= 0)
+    return -1;
+  do {
+    n = recv(fd, &m, sizeof(m), 0);
+  } while (n < 0 && errno == EINTR);
+  if (n != (ssize_t)sizeof(m) || m.magic != SCANPROC_MAGIC ||
+      m.kind != SCANPROC_MSG_READY)
+    return -1;
+  return 0;
+}
+
+/* 0 on success (including "workers disabled"). Non-zero only when hardening
+ * was requested and could not be applied: the caller must refuse to start. */
+static int scanproc_init(int want) {
   pid_t parent = getpid();
+  struct sp_config hc;
+  const struct sp_config *hcp = NULL;
   int i;
 
   if (want <= 0)
-    return;
+    return 0;
+  if (avd_scan_procs_harden) {
+    const char *user = getenv("AVD_SCAN_PROCS_USER");
+    struct passwd *pw = getpwnam(user && *user ? user : "nobody");
+
+    if (!pw || pw->pw_uid == 0 || pw->pw_gid == 0) {
+      fprintf(stderr,
+              "avd: AVD_SCAN_PROCS_HARDEN=1 but user \"%s\" is missing or "
+              "is root - refusing to start scan workers\n",
+              user && *user ? user : "nobody");
+      return -1;
+    }
+    memset(&hc, 0, sizeof(hc));
+    hc.uid = pw->pw_uid;
+    hc.gid = pw->pw_gid;
+    /* RLIMIT_DATA caps what a compromised worker can allocate. If VmData
+     * cannot be read there is no base to add the headroom to, and a worker
+     * with no data cap must not report "hardened": refuse to start. */
+    rlim_t vmdata = scanproc_vmdata_bytes();
+
+    if (!vmdata) {
+      fprintf(stderr,
+              "avd: AVD_SCAN_PROCS_HARDEN=1 but VmData cannot be read from "
+              "/proc/self/status - refusing to start scan workers without a "
+              "data limit\n");
+      return -1;
+    }
+    hc.data_limit = vmdata + SCANPROC_DATA_HEADROOM_BYTES;
+    hcp = &hc;
+  }
   scanprocs = calloc((size_t)want, sizeof(*scanprocs));
   if (!scanprocs) {
     fprintf(stderr, "avd: out of memory for scan worker table - scanning "
                     "in-process\n");
-    return;
+    return hcp ? -1 : 0;
   }
 
   /* A forked child gets a copy of any unflushed stdio buffer and would
@@ -3028,7 +3137,7 @@ static void scanproc_init(int want) {
        * keep a sibling's far end open and that sibling would never see
        * EOF when the daemon exits. */
       scanproc_close_other_fds(sv[1]);
-      scanproc_child_main(sv[1], parent);
+      scanproc_child_main(sv[1], parent, hcp);
     }
     close(sv[1]);
     scanprocs[i].pid = pid;
@@ -3037,6 +3146,13 @@ static void scanproc_init(int want) {
     scanprocs[i].busy = false;
     scanproc_n++;
     scanproc_alive++;
+    if (hcp && scanproc_wait_ready(sv[0]) != 0) {
+      fprintf(stderr,
+              "avd: hardened scan worker %d did not report ready - refusing "
+              "to run unhardened workers\n",
+              i);
+      return -1;
+    }
   }
 
   if (scanproc_alive == 0) {
@@ -3045,10 +3161,11 @@ static void scanproc_init(int want) {
     free(scanprocs);
     scanprocs = NULL;
     scanproc_n = 0;
-    return;
+    return hcp ? -1 : 0;
   }
-  printf("avd: started %d scan worker process(es) (requested %d)\n",
-         scanproc_alive, want);
+  printf("avd: started %d scan worker process(es) (requested %d)%s\n",
+         scanproc_alive, want, hcp ? ", hardened" : "");
+  return 0;
 }
 
 /* Collect retired workers that finally exited, without blocking, and
@@ -3577,6 +3694,68 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
             path);
   }
   scan_unavailable(sha256_hex, out);
+}
+
+/* With hardened workers, push a small scan through EVERY worker before avd
+ * serves anything. A seccomp gap on this libc (a syscall the filter does
+ * not list) would otherwise surface as "no verdict" on live scans; here it
+ * is a loud startup failure. 0 = fine (or nothing to test). */
+static int scanproc_selftest(void) {
+  static const char body[] = "avd scan worker self-test\n";
+  int fd;
+
+  if (!scanprocs || !avd_scan_procs_harden)
+    return 0;
+  fd = memfd_create("avd-selftest", MFD_CLOEXEC);
+  if (fd < 0 || write(fd, body, sizeof(body) - 1) != (ssize_t)sizeof(body) - 1) {
+    fprintf(stderr, "avd: scan worker self-test: no memfd: %s\n",
+            strerror(errno));
+    if (fd >= 0)
+      close(fd);
+    return -1;
+  }
+  for (int i = 0; i < scanproc_n; i++) {
+    struct scanproc_req req;
+    struct scanproc_resp resp;
+    struct timespec dl;
+    size_t held = 0;
+    int rc;
+
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += 30;
+    memset(&req, 0, sizeof(req));
+    req.magic = SCANPROC_MAGIC;
+    req.on_demand = 1;
+    req.deadline_sec = (int64_t)dl.tv_sec;
+    req.deadline_nsec = (int64_t)dl.tv_nsec;
+    snprintf(req.path, sizeof(req.path), "selftest");
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+      fprintf(stderr,
+              "avd: scan worker self-test: cannot rewind the probe: %s - "
+              "refusing to start\n",
+              strerror(errno));
+      close(fd);
+      return -1;
+    }
+    rc = scanproc_roundtrip(&scanprocs[i], fd, &req, &resp, &held, &dl);
+    if (held)
+      yara_snapshot_release(held);
+    /* Any valid, complete verdict passes: a custom rule in the rules
+     * directory may legitimately match the probe text. What fails is a
+     * dead worker, a broken reply or an incomplete scan. */
+    if (rc != SCANPROC_RT_OK || !scanproc_resp_valid(&resp) ||
+        resp.incomplete) {
+      fprintf(stderr,
+              "avd: hardened scan worker %d failed its self-test scan "
+              "(rc=%d) - the seccomp filter probably blocks a syscall the "
+              "probe reached; refusing to start\n",
+              i, rc);
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  return 0;
 }
 
 /* Stop idle workers at shutdown: closing the socket ends the worker's
@@ -5954,6 +6133,7 @@ int main(int argc, char **argv) {
                                             SCAN_TIMEOUT_SECS,
                                             AVD_SCAN_TIMEOUT_MIN,
                                             AVD_SCAN_TIMEOUT_MAX);
+  avd_scan_procs_harden = parse_tunable_env("AVD_SCAN_PROCS_HARDEN", 0, 0, 1);
   avd_scan_procs = parse_tunable_env("AVD_SCAN_PROCS", AVD_SCAN_PROCS_DEFAULT,
                                      AVD_SCAN_PROCS_MIN, AVD_SCAN_PROCS_MAX);
 
@@ -6088,7 +6268,10 @@ int main(int argc, char **argv) {
    * point at which forking scan workers is safe (they inherit the
    * loaded state copy-on-write) and before the netlink socket exists,
    * so no worker holds it. */
-  scanproc_init(avd_scan_procs);
+  if (scanproc_init(avd_scan_procs) != 0)
+    return 1;
+  if (scanproc_selftest() != 0)
+    return 1;
 
   sock = nl_socket_alloc();
   if (!sock) {

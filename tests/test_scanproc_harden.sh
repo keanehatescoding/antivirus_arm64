@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+#
+# tests/test_scanproc_harden.sh - the scan-worker hardening (#102,
+# userspace/avd/scanproc_harden.h and its use in avd.c).
+#
+# Three layers, all against the real kernel, nothing mocked:
+#   1. the hardening sequence + seccomp filter in a forked child: what a
+#      hardened process can still do works, and each thing it must not be
+#      able to do (open a file, open a socket, exec, kill, a SHARED anonymous
+#      mmap, write to the IPC descriptor, raise a limit, regain root) kills it
+#   2. real hardened scan workers from avd.c (AVD_SCAN_PROCS_HARDEN=1): their
+#      /proc/<pid>/status must show the dedicated uid, empty capability sets,
+#      NoNewPrivs and seccomp mode 2
+#   3. end to end through scan_dispatch(): clean files (text, random, empty,
+#      an ELF, a 40 MB file) come back CLEAN, and an ELF without section
+#      headers is convicted by the shipped rules, i.e. the worker's logging
+#      and the whole YARA path work under the filter
+# The filter is built from the host's own __NR_* numbers, so on an aarch64
+# runner this checks the aarch64 filter, which is the one that ships.
+#
+# Needs root (it changes uid and drops capabilities) and the avd build
+# dependencies. Without root it SKIPs; AV_HARDEN_REQUIRED=1 turns a skip into
+# a failure so CI cannot go green by skipping.
+#   pkexec tests/test_scanproc_harden.sh
+#
+set -u
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AVD_DIR="$REPO_ROOT/userspace/avd"
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_scanproc_harden.XXXXXX")" || exit 1
+
+# shellcheck disable=SC2317,SC2329
+# False positive: cleanup() IS invoked, via `trap` on the next line.
+cleanup() { rm -rf "$BUILD_DIR"; }
+trap cleanup EXIT
+
+skip() {
+    if [ "${AV_HARDEN_REQUIRED:-0}" = "1" ]; then
+        echo "FAIL: $1 (AV_HARDEN_REQUIRED=1, so this is not a skip)"
+        exit 1
+    fi
+    echo "SKIP: $1"
+    exit 0
+}
+
+[ "$(id -u)" -eq 0 ] || skip "needs root (changes uid, drops capabilities)"
+command -v cc >/dev/null 2>&1 || skip "cc not found"
+PKG_CONFIG="${PKG_CONFIG:-pkg-config}"
+"$PKG_CONFIG" --exists libnl-genl-3.0 yara 2>/dev/null \
+    || skip "libnl-genl-3.0 and yara dev packages not found"
+getent passwd nobody >/dev/null || skip "no 'nobody' user to drop to"
+# Every dependency the later layers need is probed HERE, before any test has
+# run, so that a missing one is a clean skip and a later compile error cannot
+# turn a recorded failure into a skip.
+printf '#include <fuzzy.h>\nint main(void) { char h[FUZZY_MAX_RESULT]; return fuzzy_hash_buf((const unsigned char *)"x", 1, h); }\n' \
+    > "$BUILD_DIR/fuzzy_probe.c"
+# shellcheck disable=SC2046 # pkg-config output is meant to word-split
+cc $("$PKG_CONFIG" --cflags fuzzy 2>/dev/null) "$BUILD_DIR/fuzzy_probe.c" \
+    -o "$BUILD_DIR/fuzzy_probe" \
+    $("$PKG_CONFIG" --libs fuzzy 2>/dev/null || echo -lfuzzy) >/dev/null 2>&1 \
+    || skip "libfuzzy (ssdeep) dev package not found (libfuzzy-dev / ssdeep)"
+
+FAIL=0
+pass() { echo "  PASS: $1"; }
+fail() { echo "  FAIL: $1"; FAIL=1; }
+
+# ---------------------------------------------------------------- layer 1
+cat > "$BUILD_DIR/filter.c" <<'EOF'
+#define _GNU_SOURCE
+#include "scanproc_harden.h"
+#include <sys/wait.h>
+
+/* Run case `which` in a hardened child. Returns 0 if it finished normally,
+ * -SIG if the filter killed it, 100+step if hardening itself failed. */
+static int run(int which) {
+  int sv[2], st;
+  pid_t pid;
+
+  int logfd = -1;
+
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0)
+    return -1000;
+  if (which == 12) {
+    /* stdout is a regular file, as with `avd > file` */
+    char tmpl[] = "/tmp/av_harden_log.XXXXXX";
+
+    logfd = mkstemp(tmpl);
+    if (logfd < 0) {
+      close(sv[0]);
+      close(sv[1]);
+      return -1002;
+    }
+    unlink(tmpl);
+  }
+  pid = fork();
+  if (pid < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    if (logfd >= 0)
+      close(logfd);
+    return -1001;
+  }
+  if (pid == 0) {
+    if (logfd >= 0 && dup2(logfd, 1) < 0)
+      _exit(70);
+    struct sp_config c = {.uid = 65534, .gid = 65534, .data_limit = 512UL << 20,
+                          .ipc_fd = sv[1], .parent = getppid()};
+    char b[8];
+    int r = sp_harden(&c);
+
+    if (r)
+      _exit(100 + r);
+    switch (which) {
+    case 0: {
+      void *m = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (m == MAP_FAILED || send(sv[1], "x", 1, MSG_NOSIGNAL) != 1 ||
+          write(1, "", 0) != 0 || write(2, "", 0) != 0 || getpid() <= 0)
+        _exit(60);
+      _exit(0);
+    }
+    case 1: syscall(__NR_openat, AT_FDCWD, "/etc/passwd", O_RDONLY, 0); break;
+    case 2: mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0); break;
+    case 3: write(sv[1], "x", 1); break;
+    case 4: send(0, b, 1, 0); break;
+    case 5: syscall(__NR_kill, getppid(), 0); break;
+    case 6: socket(AF_INET, SOCK_STREAM, 0); break;
+    case 7: syscall(__NR_execve, "/bin/true", NULL, NULL); break;
+    case 8: syscall(__NR_write, 1 | (1LL << 32), "", 0); break;
+    case 9: setrlimit(RLIMIT_NOFILE, &(struct rlimit){1000, 1000}); break;
+    case 10: syscall(__NR_setuid, 0); break;
+    case 11: mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN,
+                  -1, 0); break;
+    case 12: /* RLIMIT_FSIZE=0 on a regular-file stdout: EFBIG, not SIGXFSZ */
+      if (write(1, "log line\n", 9) == -1 && errno == EFBIG)
+        _exit(0);
+      _exit(56);
+    }
+    _exit(55); /* reaching here means the syscall was NOT refused */
+  }
+  while (waitpid(pid, &st, 0) < 0) {
+    if (errno != EINTR) {
+      close(sv[0]);
+      close(sv[1]);
+      if (logfd >= 0)
+        close(logfd);
+      return -1003;
+    }
+  }
+  close(sv[0]);
+  close(sv[1]);
+  if (logfd >= 0)
+    close(logfd);
+  return WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st);
+}
+
+int main(void) {
+  static const char *name[] = {
+      "allowed set works",   "openat",           "MAP_SHARED|MAP_ANONYMOUS",
+      "write to IPC fd",     "send on other fd", "kill",
+      "socket",              "execve",           "write, fd with high bits set",
+      "setrlimit",           "setuid(0)",        "MAP_GROWSDOWN",
+      "log write to a regular-file stdout survives (EFBIG, no SIGXFSZ)"};
+  int bad = 0;
+
+  for (int i = 0; i < (int)(sizeof(name) / sizeof(name[0])); i++) {
+    int r = run(i);
+    int ok = (i == 0 || i == 12) ? r == 0 : r == -SIGSYS;
+
+    printf("%s %s (result %d)\n", ok ? "PASS:" : "FAIL:", name[i], r);
+    bad += !ok;
+  }
+  return bad != 0;
+}
+EOF
+
+echo "== hardening sequence and seccomp filter =="
+if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" "$BUILD_DIR/filter.c" -o "$BUILD_DIR/filter" 2>"$BUILD_DIR/cc1.log"; then
+    cat "$BUILD_DIR/cc1.log"
+    fail "filter test did not compile"
+else
+    "$BUILD_DIR/filter" >"$BUILD_DIR/filter.out" 2>&1
+    FILTER_RC=$?
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            *) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/filter.out"
+    # a harness that died before printing anything must not pass silently
+    if [ "$FILTER_RC" -ne 0 ]; then
+        fail "filter harness exited with status $FILTER_RC"
+        tail -5 "$BUILD_DIR/filter.out"
+    fi
+    [ -s "$BUILD_DIR/filter.out" ] || fail "filter harness printed no results"
+fi
+
+# ----------------------------------------------------------- layers 2 and 3
+cat > "$BUILD_DIR/workers.c" <<'EOF'
+#define _GNU_SOURCE
+#define main avd_real_main
+#include "avd.c"
+#undef main
+
+static int field(pid_t pid, const char *key, char *out, size_t n) {
+  char path[64], line[256];
+  FILE *f;
+  size_t kl = strlen(key);
+
+  snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+  f = fopen(path, "r");
+  if (!f)
+    return -1;
+  while (fgets(line, sizeof(line), f)) {
+    if (!strncmp(line, key, kl)) {
+      char *v = line + kl;
+
+      while (*v == ' ' || *v == '\t')
+        v++;
+      v[strcspn(v, "\n")] = '\0';
+      snprintf(out, n, "%s", v);
+      fclose(f);
+      return 0;
+    }
+  }
+  fclose(f);
+  return -1;
+}
+
+static int check(const char *what, int ok) {
+  printf("%s %s\n", ok ? "PASS:" : "FAIL:", what);
+  return !ok;
+}
+
+static void scan(const char *path, struct scan_result *r) {
+  uid_t ou;
+  int fd = open(path, O_RDONLY);
+
+  if (fd < 0) {
+    perror(path);
+    exit(2);
+  }
+  scan_dispatch(fd, path, NULL, 1, true, NULL, r, &ou);
+  close(fd);
+}
+
+int main(int argc, char **argv) {
+  struct scan_result r;
+  int bad = 0;
+
+  if (argc < 9)
+    return 2;
+  avd_scan_procs_harden = 1;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  bad += check("scanproc_init() succeeds with hardening on",
+               scanproc_init(2) == 0);
+  bad += check("self-test scan passes in every worker", scanproc_selftest() == 0);
+  if (!scanprocs)
+    return 1;
+
+  for (int i = 0; i < scanproc_n; i++) {
+    char v[128], what[96];
+
+    if (field(scanprocs[i].pid, "Uid:", v, sizeof(v)) == 0) {
+      unsigned u[4] = {0};
+
+      sscanf(v, "%u %u %u %u", &u[0], &u[1], &u[2], &u[3]);
+      snprintf(what, sizeof(what), "worker %d: real/effective/saved uid not 0", i);
+      bad += check(what, u[0] != 0 && u[1] != 0 && u[2] != 0);
+    } else {
+      bad += check("worker uid readable", 0);
+    }
+    snprintf(what, sizeof(what), "worker %d: CapEff/CapPrm/CapBnd all zero", i);
+    {
+      char a[64] = "x", b[64] = "x", c[64] = "x";
+
+      field(scanprocs[i].pid, "CapEff:", a, sizeof(a));
+      field(scanprocs[i].pid, "CapPrm:", b, sizeof(b));
+      field(scanprocs[i].pid, "CapBnd:", c, sizeof(c));
+      bad += check(what, !strcmp(a, "0000000000000000") &&
+                             !strcmp(b, "0000000000000000") &&
+                             !strcmp(c, "0000000000000000"));
+    }
+    {
+      char nnp[16] = "x", sec[16] = "x";
+
+      field(scanprocs[i].pid, "NoNewPrivs:", nnp, sizeof(nnp));
+      field(scanprocs[i].pid, "Seccomp:", sec, sizeof(sec));
+      snprintf(what, sizeof(what), "worker %d: NoNewPrivs 1, Seccomp mode 2", i);
+      bad += check(what, !strcmp(nnp, "1") && !strcmp(sec, "2"));
+    }
+  }
+
+  for (int i = 4; i < 8; i++) {
+    char what[160];
+
+    scan(argv[i], &r);
+    snprintf(what, sizeof(what), "clean file is CLEAN, with a verdict: %s", argv[i]);
+    bad += check(what, r.verdict == AV_VERDICT_CLEAN && !r.incomplete &&
+                           !r.unavailable);
+  }
+  scan(argv[8], &r);
+  bad += check("40 MB random file scans CLEAN in a hardened worker",
+               r.verdict == AV_VERDICT_CLEAN && !r.incomplete && !r.unavailable);
+  scan(argv[9], &r);
+  bad += check("ELF without section headers is convicted by the shipped rules",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable &&
+                   strstr(r.rule_name, "No_Section_Headers") != NULL);
+  bad += check("every worker survived all of the above", scanproc_alive == 2);
+  scanproc_shutdown();
+  return bad != 0;
+}
+EOF
+
+echo "== hardened workers inside avd =="
+: > "$BUILD_DIR/corpus_empty"
+printf 'hello world\n' > "$BUILD_DIR/text.txt"
+head -c 3000000 /dev/urandom > "$BUILD_DIR/rand.bin"
+: > "$BUILD_DIR/empty.bin"
+head -c 40000000 /dev/urandom > "$BUILD_DIR/big.bin"
+ELF_SRC="$(command -v ls)"
+cp "$ELF_SRC" "$BUILD_DIR/clean_elf.bin"
+cp "$ELF_SRC" "$BUILD_DIR/nosec_elf.bin"
+# Zero e_shoff, e_shnum and e_shstrndx: the section-header table "disappears".
+python3 - "$BUILD_DIR/nosec_elf.bin" <<'EOF'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, "rb").read())
+d[0x28:0x30] = b"\0" * 8
+d[0x3c:0x40] = b"\0" * 4
+open(p, "wb").write(d)
+EOF
+
+WORKERS_BUILT=1
+# shellcheck disable=SC2046 # pkg-config output is meant to word-split
+if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 yara) \
+        "$BUILD_DIR/workers.c" "$AVD_DIR/sha256.c" "$AVD_DIR/tlsh_core.c" \
+        "$AVD_DIR/tlsh_shim.c" -o "$BUILD_DIR/workers" \
+        $("$PKG_CONFIG" --libs libnl-genl-3.0 yara) -lfuzzy -lpthread -lm \
+        2>"$BUILD_DIR/cc2.log"; then
+    # dependencies were probed up front, so this is a real build failure
+    grep -E "error" "$BUILD_DIR/cc2.log" | head -5
+    fail "could not build the worker harness"
+    WORKERS_BUILT=0
+fi
+
+if [ "$WORKERS_BUILT" -eq 1 ]; then
+    "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+        "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+        "$BUILD_DIR/nosec_elf.bin" >"$BUILD_DIR/workers.out" 2>"$BUILD_DIR/workers.err"
+    WORKERS_RC=$?
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/workers.out"
+    # a harness that died early prints few or no lines; that must not pass
+    if [ "$WORKERS_RC" -ne 0 ]; then
+        fail "worker harness exited with status $WORKERS_RC"
+        tail -8 "$BUILD_DIR/workers.err"
+    fi
+
+fi
+
+echo
+if [ "$FAIL" -eq 0 ]; then
+    echo "scanproc hardening: all checks passed"
+    exit 0
+fi
+echo "scanproc hardening: FAILED"
+exit 1

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# tests/run_all.sh - builds everything and runs all eighteen suites below.
+# tests/run_all.sh - builds everything and runs all nineteen suites below.
 # Used by .githooks/pre-push, and safe to run manually any time:
 #   tests/run_all.sh
 #
@@ -77,6 +77,12 @@ echo "### test_wire_escape.sh (control-protocol percent-escaping, #59/#64) ###"
 # decoder (avd_client.unescape_field) against the same vectors, so the
 # two implementations cannot drift apart silently.
 "$REPO_ROOT/tests/test_wire_escape.sh" || FAIL=1
+
+echo
+echo "### test_scanproc_harden.sh (scan-worker privilege drop + seccomp, #102) ###"
+# Needs root (changes uid, drops capabilities): runs under the pkexec
+# elevation above on aarch64, and skips itself on an unprivileged host.
+"$REPO_ROOT/tests/test_scanproc_harden.sh" || FAIL=1
 
 echo
 echo "### test_fuzz_replay.sh (libFuzzer seed-corpus replay for avd's parsers, #103) ###"
