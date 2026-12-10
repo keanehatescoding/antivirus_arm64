@@ -335,8 +335,8 @@ d[0x3c:0x40] = b"\0" * 4
 open(p, "wb").write(d)
 EOF
 
-# shellcheck disable=SC2046 # pkg-config output is meant to word-split
 WORKERS_BUILT=1
+# shellcheck disable=SC2046 # pkg-config output is meant to word-split
 if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 yara) \
         "$BUILD_DIR/workers.c" "$AVD_DIR/sha256.c" "$AVD_DIR/tlsh_core.c" \
         "$AVD_DIR/tlsh_shim.c" -o "$BUILD_DIR/workers" \
