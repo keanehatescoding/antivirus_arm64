@@ -3390,6 +3390,16 @@ static void scanproc_sup_stop(void) {
   }
 }
 
+/* CLOCK_MONOTONIC, to match the deadlines the respawn thread computes. */
+static void scanproc_respawn_cv_init(void) {
+  pthread_condattr_t ca;
+
+  pthread_condattr_init(&ca);
+  pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+  pthread_cond_init(&scanproc_respawn_cv, &ca);
+  pthread_condattr_destroy(&ca);
+}
+
 /* Give up on the pool. Hardened mode must not carry on without it. */
 static int scanproc_init_giveup(bool hardened) {
   scanproc_sup_stop();
@@ -3451,14 +3461,7 @@ static int scanproc_init(int want) {
     scanprocs[i].fd = -1;
     scanprocs[i].pidfd = -1;
   }
-  {
-    pthread_condattr_t ca;
-
-    pthread_condattr_init(&ca);
-    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_cond_init(&scanproc_respawn_cv, &ca);
-    pthread_condattr_destroy(&ca);
-  }
+  scanproc_respawn_cv_init();
 
   /* The supervisor forks every worker from here on, so it must see the
    * loaded rules and corpora exactly as the daemon does now. A forked
