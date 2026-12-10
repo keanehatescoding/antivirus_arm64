@@ -2730,14 +2730,22 @@ record:
  * (handle_scan_request()), the SCAN command reports INCOMPLETE, and the
  * fanotify gate applies its fail-open/fail-closed policy. The file is
  * never re-scanned in the daemon, so a file that crashes a parser
- * cannot take the daemon down with it. Retired workers are not
- * replaced yet (respawning from a multithreaded daemon needs a
- * pre-thread supervisor, a later step); once every worker is gone,
- * scans fall back to running in the daemon so the AV does not go blind.
+ * cannot take the daemon down with it. A retired worker is replaced: a
+ * background thread asks a small supervisor process for a new one, at a
+ * bounded rate so a file that kills every worker cannot turn into a fork
+ * storm. Until the replacement is up, unhardened mode scans in the daemon
+ * so the AV does not go blind. Hardened mode (AVD_SCAN_PROCS_HARDEN=1)
+ * never scans in the root daemon: requests wait for a replacement until
+ * their deadline and then report no verdict.
  *
- * scanproc_init() must run before the first pthread_create(): forking
- * from a multithreaded process is only safe up to exec, and the workers
- * never exec.
+ * The supervisor exists because the daemon cannot fork workers once it
+ * has threads (forking from a multithreaded process is only safe up to
+ * exec, and workers never exec). scanproc_init() must run before the
+ * first pthread_create(): it forks the supervisor, which is single
+ * threaded for its whole life and forks every worker, the first ones
+ * included. The daemon gets each worker's socket and a pidfd back over
+ * SCM_RIGHTS; it signals and waits for workers through the pidfd, so it
+ * never needs to wait() on a pid the supervisor has already reaped.
  */
 #define AVD_SCAN_PROCS_DEFAULT 0
 #define AVD_SCAN_PROCS_MIN 0
@@ -2760,6 +2768,33 @@ record:
 #define SCANPROC_DATA_HEADROOM_BYTES \
   ((rlim_t)YARA_SNAPSHOT_BUDGET_BYTES + (rlim_t)512 * 1024 * 1024)
 #define SCANPROC_READY_TIMEOUT_MS 10000
+
+/* Supervisor protocol (daemon <-> supervisor, SOCK_SEQPACKET). The only
+ * request is SPAWN; the reply carries the new worker's socket and its
+ * pidfd (two SCM_RIGHTS descriptors, in that order). */
+#define SCANPROC_SUP_MAGIC 0x41565333u /* "AVS3" */
+#define SCANPROC_SUP_SPAWN 1u
+#define SCANPROC_SUP_SPAWNED 2u
+/* Respawn rate limit: a burst of this many spawns, refilled one per
+ * SCANPROC_RESPAWN_REFILL_SEC. After a failed spawn wait
+ * SCANPROC_RESPAWN_RETRY_SEC before the next try. */
+#define SCANPROC_RESPAWN_BURST 8
+#define SCANPROC_RESPAWN_REFILL_SEC 5
+#define SCANPROC_RESPAWN_RETRY_SEC 1
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434 /* same number on every architecture */
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+
+struct scanproc_sup_msg {
+  uint32_t magic;
+  uint32_t kind;
+  int32_t pid; /* SPAWNED: the worker's pid (for logs only) */
+  int32_t err; /* SPAWNED: 0, or the errno the supervisor hit */
+};
 
 struct scanproc_req {
   uint32_t magic;
@@ -2788,15 +2823,19 @@ struct scanproc_resp {
 struct scanproc {
   pid_t pid;
   int fd;
-  bool alive; /* guarded by scanproc_lock */
-  bool busy;  /* guarded by scanproc_lock */
+  int pidfd;
+  bool alive;          /* guarded by scanproc_lock */
+  bool busy;           /* guarded by scanproc_lock */
+  bool respawn_wanted; /* dead, waiting for the respawn thread */
+  bool spawning;       /* the respawn thread is building a replacement */
 };
 
 /* A retired worker that did not exit within the bounded wait (stuck in
  * uninterruptible I/O). Its snapshot may still be resident, so the
- * budget it was granted stays charged until it is actually reaped. */
+ * budget it was granted stays charged until it is actually gone. */
 struct scanproc_pending {
   pid_t pid;
+  int pidfd;
   size_t held;
 };
 
@@ -2806,6 +2845,15 @@ static int scanproc_alive; /* guarded by scanproc_lock */
 static struct scanproc_pending scanproc_pending[AVD_SCAN_PROCS_MAX];
 static int scanproc_pending_n; /* guarded by scanproc_lock */
 static pthread_mutex_t scanproc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The supervisor (see above). scanproc_sup_fd is used by one thread at a
+ * time: scanproc_init() before any thread exists, then the respawn thread. */
+static int scanproc_sup_fd = -1;
+static pid_t scanproc_sup_pid;
+static pthread_t scanproc_respawn_tid;
+static bool scanproc_respawn_run;    /* guarded by scanproc_lock */
+static bool scanproc_respawn_joined; /* thread created and not yet joined */
+static pthread_cond_t scanproc_respawn_cv; /* CLOCK_MONOTONIC */
 
 /* A caller waiting for a worker. Waiters form a FIFO and a returning
  * worker is handed straight to the head of it. A plain condvar would
@@ -3066,12 +3114,300 @@ static int scanproc_wait_ready(int fd) {
   return 0;
 }
 
+/* Send `m` with up to two descriptors. Returns 0 or -1. */
+static int scanproc_sup_send(int sfd, const struct scanproc_sup_msg *m,
+                             const int *fds, int nfds) {
+  union {
+    char buf[CMSG_SPACE(2 * sizeof(int))];
+    struct cmsghdr align;
+  } u;
+  struct iovec iov = {.iov_base = (void *)m, .iov_len = sizeof(*m)};
+  struct msghdr mh;
+  ssize_t n;
+
+  memset(&u, 0, sizeof(u));
+  memset(&mh, 0, sizeof(mh));
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  if (nfds > 0) {
+    struct cmsghdr *cm;
+
+    mh.msg_control = u.buf;
+    mh.msg_controllen = CMSG_SPACE((size_t)nfds * sizeof(int));
+    cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int));
+    memcpy(CMSG_DATA(cm), fds, (size_t)nfds * sizeof(int));
+  }
+  do {
+    n = sendmsg(sfd, &mh, MSG_NOSIGNAL);
+  } while (n < 0 && errno == EINTR);
+  return n == (ssize_t)sizeof(*m) ? 0 : -1;
+}
+
+/* Supervisor: fork one worker and answer with its socket and pidfd.
+ * Returns 0, or -1 if the reply could not be sent (the daemon is gone). */
+static int scanproc_sup_do_spawn(int ctl, const struct sp_config *harden) {
+  struct scanproc_sup_msg r;
+  pid_t me = getpid();
+  pid_t pid;
+  int sv[2];
+  int pidfd = -1;
+
+  memset(&r, 0, sizeof(r));
+  r.magic = SCANPROC_SUP_MAGIC;
+  r.kind = SCANPROC_SUP_SPAWNED;
+
+  fflush(NULL);
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+    r.err = errno;
+    return scanproc_sup_send(ctl, &r, NULL, 0);
+  }
+  pid = fork();
+  if (pid < 0) {
+    r.err = errno;
+    close(sv[0]);
+    close(sv[1]);
+    return scanproc_sup_send(ctl, &r, NULL, 0);
+  }
+  if (pid == 0) {
+    /* Keep nothing but our end: not the supervisor socket, not a
+     * sibling's. A leaked far end would keep that sibling from seeing
+     * EOF when the daemon goes away. */
+    scanproc_close_other_fds(sv[1]);
+    scanproc_child_main(sv[1], me, harden);
+  }
+  close(sv[1]);
+  /* Opened while the child is still ours to reap, so the pid cannot have
+   * been recycled yet. */
+  pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+  if (pidfd < 0) {
+    r.err = errno;
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(sv[0]);
+    return scanproc_sup_send(ctl, &r, NULL, 0);
+  }
+  r.pid = (int32_t)pid;
+  {
+    int fds[2] = {sv[0], pidfd};
+    int rc = scanproc_sup_send(ctl, &r, fds, 2);
+
+    close(sv[0]);
+    close(pidfd);
+    if (rc != 0)
+      kill(pid, SIGKILL);
+    return rc;
+  }
+}
+
+/* The supervisor process. Never returns. It stays single threaded and
+ * does nothing but fork workers on request and reap them. */
+static void scanproc_supervisor_main(int ctl, pid_t daemon,
+                                     const struct sp_config *harden) {
+  struct sigaction sa;
+  sigset_t none;
+
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (getppid() != daemon)
+    _exit(1);
+  prctl(PR_SET_NAME, "avd-scansup");
+
+  /* Shutdown is the daemon closing our socket. */
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGTERM, &sa, NULL);
+  sigaction(SIGHUP, &sa, NULL);
+  /* The daemon blocks signals around thread creation; do not hand that
+   * mask on to the workers we fork. */
+  sigemptyset(&none);
+  sigprocmask(SIG_SETMASK, &none, NULL);
+
+  for (;;) {
+    struct scanproc_sup_msg m;
+    struct pollfd pf = {.fd = ctl, .events = POLLIN};
+    ssize_t n;
+    int pr;
+
+    /* Dead workers are collected at least every 200 ms, so a zombie
+     * never lingers long; their pidfds (held by the daemon) already
+     * report the exit before that. */
+    while (waitpid(-1, NULL, WNOHANG) > 0)
+      ;
+    pr = poll(&pf, 1, 200);
+    if (pr < 0) {
+      if (errno == EINTR)
+        continue;
+      _exit(1);
+    }
+    if (pr == 0)
+      continue;
+    do {
+      n = recv(ctl, &m, sizeof(m), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0)
+      _exit(0); /* daemon closed its end: workers die with us */
+    if (n != (ssize_t)sizeof(m) || m.magic != SCANPROC_SUP_MAGIC ||
+        m.kind != SCANPROC_SUP_SPAWN)
+      _exit(1);
+    if (scanproc_sup_do_spawn(ctl, harden) != 0)
+      _exit(1);
+  }
+}
+
+/* Wait up to `ms` for the worker behind `pidfd` to exit. */
+static bool scanproc_pidfd_wait(int pidfd, int ms) {
+  struct pollfd pf = {.fd = pidfd, .events = POLLIN};
+  int rc;
+
+  do {
+    rc = poll(&pf, 1, ms);
+  } while (rc < 0 && errno == EINTR);
+  return rc != 0; /* readable (exited), or an error: nothing left to wait for */
+}
+
+static void scanproc_pidfd_kill(int pidfd) {
+  syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0U);
+}
+
+/* Ask the supervisor for a worker. On success fills pid/fd/pidfd; when
+ * `hardened`, also waits for the worker's READY. -1 on any failure, with
+ * nothing left running. */
+static int scanproc_spawn(struct scanproc *out, bool hardened) {
+  union {
+    char buf[CMSG_SPACE(2 * sizeof(int))];
+    struct cmsghdr align;
+  } u;
+  struct scanproc_sup_msg m;
+  struct iovec iov = {.iov_base = &m, .iov_len = sizeof(m)};
+  struct pollfd pf = {.fd = scanproc_sup_fd, .events = POLLIN};
+  struct msghdr mh;
+  struct cmsghdr *cm;
+  int fds[2] = {-1, -1};
+  int pr;
+  ssize_t n;
+  bool got = false;
+
+  if (scanproc_sup_fd < 0)
+    return -1;
+  memset(&m, 0, sizeof(m));
+  m.magic = SCANPROC_SUP_MAGIC;
+  m.kind = SCANPROC_SUP_SPAWN;
+  if (scanproc_sup_send(scanproc_sup_fd, &m, NULL, 0) != 0) {
+    fprintf(stderr, "avd: scan supervisor unreachable: %s\n", strerror(errno));
+    return -1;
+  }
+  do {
+    pr = poll(&pf, 1, SCANPROC_READY_TIMEOUT_MS);
+  } while (pr < 0 && errno == EINTR);
+  if (pr <= 0) {
+    fprintf(stderr, "avd: scan supervisor did not answer a spawn request\n");
+    return -1;
+  }
+
+  memset(&mh, 0, sizeof(mh));
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  mh.msg_control = u.buf;
+  mh.msg_controllen = sizeof(u.buf);
+  do {
+    n = recvmsg(scanproc_sup_fd, &mh, MSG_CMSG_CLOEXEC);
+  } while (n < 0 && errno == EINTR);
+
+  for (cm = n > 0 ? CMSG_FIRSTHDR(&mh) : NULL; cm; cm = CMSG_NXTHDR(&mh, cm)) {
+    if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
+      continue;
+    size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    int tmp[2 * 4];
+
+    if (cnt > sizeof(tmp) / sizeof(tmp[0]))
+      cnt = sizeof(tmp) / sizeof(tmp[0]);
+    memcpy(tmp, CMSG_DATA(cm), cnt * sizeof(int));
+    if (cnt == 2 && !got) {
+      fds[0] = tmp[0];
+      fds[1] = tmp[1];
+      got = true;
+    } else {
+      for (size_t k = 0; k < cnt; k++)
+        close(tmp[k]);
+    }
+  }
+  if (n != (ssize_t)sizeof(m) || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+      m.magic != SCANPROC_SUP_MAGIC || m.kind != SCANPROC_SUP_SPAWNED ||
+      m.err != 0 || m.pid <= 0 || !got) {
+    if (n == (ssize_t)sizeof(m) && m.err)
+      fprintf(stderr, "avd: scan supervisor could not start a worker: %s\n",
+              strerror(m.err));
+    else
+      fprintf(stderr, "avd: bad reply from the scan supervisor\n");
+    if (got) {
+      close(fds[0]);
+      close(fds[1]);
+    }
+    return -1;
+  }
+
+  if (hardened && scanproc_wait_ready(fds[0]) != 0) {
+    fprintf(stderr,
+            "avd: hardened scan worker pid %d did not report ready - refusing "
+            "to run unhardened workers\n",
+            (int)m.pid);
+    scanproc_pidfd_kill(fds[1]);
+    close(fds[0]);
+    scanproc_pidfd_wait(fds[1], 2000);
+    close(fds[1]);
+    return -1;
+  }
+  out->pid = (pid_t)m.pid;
+  out->fd = fds[0];
+  out->pidfd = fds[1];
+  return 0;
+}
+
+/* Stop the supervisor (and with it every worker). Idempotent. */
+static void scanproc_sup_stop(void) {
+  if (scanproc_sup_fd >= 0) {
+    close(scanproc_sup_fd);
+    scanproc_sup_fd = -1;
+  }
+  if (scanproc_sup_pid > 0) {
+    int t;
+
+    /* It exits on EOF within one poll interval. */
+    for (t = 0; t < 200; t++) {
+      if (waitpid(scanproc_sup_pid, NULL, WNOHANG) != 0)
+        break;
+      usleep(10000);
+    }
+    if (t == 200) {
+      kill(scanproc_sup_pid, SIGKILL);
+      waitpid(scanproc_sup_pid, NULL, 0);
+    }
+    scanproc_sup_pid = 0;
+  }
+}
+
+/* Give up on the pool. Hardened mode must not carry on without it. */
+static int scanproc_init_giveup(bool hardened) {
+  scanproc_sup_stop();
+  free(scanprocs);
+  scanprocs = NULL;
+  scanproc_n = 0;
+  scanproc_alive = 0;
+  return hardened ? -1 : 0;
+}
+
 /* 0 on success (including "workers disabled"). Non-zero only when hardening
  * was requested and could not be applied: the caller must refuse to start. */
 static int scanproc_init(int want) {
   pid_t parent = getpid();
   struct sp_config hc;
   const struct sp_config *hcp = NULL;
+  int ctl[2];
+  pid_t sup;
   int i;
 
   if (want <= 0)
@@ -3111,57 +3447,71 @@ static int scanproc_init(int want) {
                     "in-process\n");
     return hcp ? -1 : 0;
   }
-
-  /* A forked child gets a copy of any unflushed stdio buffer and would
-   * write it out a second time; flush before every fork. */
   for (i = 0; i < want; i++) {
-    int sv[2];
-    pid_t pid;
+    scanprocs[i].fd = -1;
+    scanprocs[i].pidfd = -1;
+  }
+  {
+    pthread_condattr_t ca;
 
-    fflush(NULL);
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
-      fprintf(stderr, "avd: socketpair for scan worker %d failed: %s\n", i,
-              strerror(errno));
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&scanproc_respawn_cv, &ca);
+    pthread_condattr_destroy(&ca);
+  }
+
+  /* The supervisor forks every worker from here on, so it must see the
+   * loaded rules and corpora exactly as the daemon does now. A forked
+   * child gets a copy of any unflushed stdio buffer and would write it
+   * out a second time; flush first. */
+  fflush(NULL);
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ctl) != 0) {
+    fprintf(stderr, "avd: socketpair for the scan supervisor failed: %s\n",
+            strerror(errno));
+    return scanproc_init_giveup(hcp != NULL);
+  }
+  sup = fork();
+  if (sup < 0) {
+    fprintf(stderr, "avd: fork for the scan supervisor failed: %s\n",
+            strerror(errno));
+    close(ctl[0]);
+    close(ctl[1]);
+    return scanproc_init_giveup(hcp != NULL);
+  }
+  if (sup == 0) {
+    scanproc_close_other_fds(ctl[1]);
+    scanproc_supervisor_main(ctl[1], parent, hcp);
+  }
+  close(ctl[1]);
+  scanproc_sup_fd = ctl[0];
+  scanproc_sup_pid = sup;
+
+  for (i = 0; i < want; i++) {
+    struct scanproc fresh;
+
+    memset(&fresh, 0, sizeof(fresh));
+    if (scanproc_spawn(&fresh, hcp != NULL) != 0) {
+      fprintf(stderr, "avd: could not start scan worker %d\n", i);
+      if (hcp)
+        return -1;
       break;
     }
-    pid = fork();
-    if (pid < 0) {
-      fprintf(stderr, "avd: fork for scan worker %d failed: %s\n", i,
-              strerror(errno));
-      close(sv[0]);
-      close(sv[1]);
-      break;
-    }
-    if (pid == 0) {
-      /* Drop every other worker's socket too, or this process would
-       * keep a sibling's far end open and that sibling would never see
-       * EOF when the daemon exits. */
-      scanproc_close_other_fds(sv[1]);
-      scanproc_child_main(sv[1], parent, hcp);
-    }
-    close(sv[1]);
-    scanprocs[i].pid = pid;
-    scanprocs[i].fd = sv[0];
+    scanprocs[i].pid = fresh.pid;
+    scanprocs[i].fd = fresh.fd;
+    scanprocs[i].pidfd = fresh.pidfd;
     scanprocs[i].alive = true;
     scanprocs[i].busy = false;
-    scanproc_n++;
     scanproc_alive++;
-    if (hcp && scanproc_wait_ready(sv[0]) != 0) {
-      fprintf(stderr,
-              "avd: hardened scan worker %d did not report ready - refusing "
-              "to run unhardened workers\n",
-              i);
-      return -1;
-    }
   }
+  scanproc_n = want;
+  /* Slots that could not be started are the respawn thread's to fill. */
+  for (int j = i; j < want; j++)
+    scanprocs[j].respawn_wanted = true;
 
   if (scanproc_alive == 0) {
     fprintf(stderr, "avd: no scan worker process could be started - "
                     "scanning in-process\n");
-    free(scanprocs);
-    scanprocs = NULL;
-    scanproc_n = 0;
-    return hcp ? -1 : 0;
+    return scanproc_init_giveup(hcp != NULL);
   }
   printf("avd: started %d scan worker process(es) (requested %d)%s\n",
          scanproc_alive, want, hcp ? ", hardened" : "");
@@ -3176,14 +3526,16 @@ static void scanproc_reap_pending(void) {
 
   pthread_mutex_lock(&scanproc_lock);
   for (int i = 0; i < scanproc_pending_n;) {
-    pid_t r = waitpid(scanproc_pending[i].pid, NULL, WNOHANG);
+    struct pollfd pf = {.fd = scanproc_pending[i].pidfd, .events = POLLIN};
+    int r = poll(&pf, 1, 0);
 
-    if (r == 0) {
+    if (r == 0 || (r < 0 && errno == EINTR)) {
       i++;
       continue;
     }
-    /* Reaped (r == pid) or already gone (r < 0): either way no process
-     * of ours still holds that memory. */
+    /* Readable: the worker has exited (an error means the descriptor is
+     * unusable): either way no process of ours still holds that memory. */
+    close(scanproc_pending[i].pidfd);
     freed[nfreed++] = scanproc_pending[i].held;
     scanproc_pending[i] = scanproc_pending[--scanproc_pending_n];
   }
@@ -3195,6 +3547,13 @@ static void scanproc_reap_pending(void) {
 }
 
 enum { SCANPROC_CO_OK, SCANPROC_CO_NONE, SCANPROC_CO_TIMEOUT };
+
+/* Hardened mode never scans in the root daemon, so with the pool empty
+ * callers queue for a replacement instead of being sent to the in-process
+ * fallback. Called with scanproc_lock held. */
+static bool scanproc_wait_for_respawn_locked(void) {
+  return avd_scan_procs_harden && scanproc_respawn_run;
+}
 
 static void scanproc_waiter_init(struct scanproc_waiter *w) {
   pthread_condattr_t ca;
@@ -3233,7 +3592,7 @@ static int scanproc_checkout(const struct timespec *deadline,
 
   pthread_mutex_lock(&scanproc_lock);
   *slot = NULL;
-  if (scanproc_alive == 0) {
+  if (scanproc_alive == 0 && !scanproc_wait_for_respawn_locked()) {
     pthread_mutex_unlock(&scanproc_lock);
     return SCANPROC_CO_NONE;
   }
@@ -3327,16 +3686,20 @@ static void scanproc_checkin(struct scanproc *sp) {
   pthread_mutex_unlock(&scanproc_lock);
 }
 
-/* Reap `pid`, waiting a bounded time: a worker stuck in uninterruptible
- * I/O (a hung network mount, say) survives SIGKILL until the I/O ends,
- * and that must not wedge the calling thread as well. Returns false if
- * the process was still around when the wait ran out. */
-static bool scanproc_reap(pid_t pid) {
-  for (int t = 0; t < 200; t++) {
-    if (waitpid(pid, NULL, WNOHANG) != 0)
-      return true;
-    usleep(10000);
-  }
+/* Wait a bounded time for the (already signalled) worker to exit: a
+ * worker stuck in uninterruptible I/O (a hung network mount, say)
+ * survives SIGKILL until the I/O ends, and that must not wedge the
+ * calling thread as well. Returns false if the process was still around
+ * when the wait ran out. */
+static bool scanproc_reap(int pidfd, pid_t pid) {
+  struct pollfd pf = {.fd = pidfd, .events = POLLIN};
+  int rc;
+
+  do {
+    rc = poll(&pf, 1, 2000);
+  } while (rc < 0 && errno == EINTR);
+  if (rc != 0)
+    return true;
   fprintf(stderr, "avd: scan worker pid %d did not exit after SIGKILL\n",
           (int)pid);
   return false;
@@ -3351,10 +3714,11 @@ static void scanproc_handoff_idle_locked(void);
 static void scanproc_retire(struct scanproc *sp, const char *why,
                             size_t held) {
   pid_t pid = sp->pid;
+  int pidfd = sp->pidfd;
   bool reaped;
   int left;
 
-  kill(pid, SIGKILL);
+  scanproc_pidfd_kill(pidfd);
   close(sp->fd);
   /* Retire the slot before waiting for exit: a worker stuck in I/O can
    * take about two seconds to die after SIGKILL, and a caller with little
@@ -3363,31 +3727,44 @@ static void scanproc_retire(struct scanproc *sp, const char *why,
   pthread_mutex_lock(&scanproc_lock);
   sp->alive = false;
   sp->busy = false;
+  sp->fd = -1;
+  sp->pidfd = -1;
+  sp->respawn_wanted = true;
   left = --scanproc_alive;
   if (left == 0) {
-    scanproc_fail_waiters_locked();
+    /* Hardened callers keep waiting for the replacement. */
+    if (!scanproc_wait_for_respawn_locked())
+      scanproc_fail_waiters_locked();
   } else {
     scanproc_handoff_idle_locked();
   }
+  pthread_cond_signal(&scanproc_respawn_cv);
   pthread_mutex_unlock(&scanproc_lock);
 
-  reaped = scanproc_reap(pid);
+  reaped = scanproc_reap(pidfd, pid);
   /* The grant stays charged until exit is confirmed: a stuck worker may
    * still hold its snapshot. */
   pthread_mutex_lock(&scanproc_lock);
   if (!reaped && scanproc_pending_n < AVD_SCAN_PROCS_MAX) {
     scanproc_pending[scanproc_pending_n].pid = pid;
+    scanproc_pending[scanproc_pending_n].pidfd = pidfd;
     scanproc_pending[scanproc_pending_n].held = held;
     scanproc_pending_n++;
     held = 0;
+    pidfd = -1;
   }
   pthread_mutex_unlock(&scanproc_lock);
+  if (pidfd >= 0)
+    close(pidfd);
   if (held)
     yara_snapshot_release(held);
   fprintf(stderr,
           "avd: scan worker pid %d retired (%s); %d worker(s) left%s\n",
           (int)pid, why, left,
-          left == 0 ? " - falling back to in-process scanning" : "");
+          left != 0 ? ""
+          : avd_scan_procs_harden
+              ? " - waiting for a replacement (no in-process fallback)"
+              : " - scanning in-process until a replacement is up");
 }
 
 #define SCANPROC_RT_OK 0
@@ -3619,6 +3996,17 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
     return;
   }
   if (rc == SCANPROC_CO_NONE) {
+    /* Hardened mode exists so that parsing hostile files never happens in
+     * the root daemon: with no worker to hand the file to there is no
+     * verdict, and the caller's own policy (fail-open/fail-closed) applies. */
+    if (avd_scan_procs_harden) {
+      fprintf(stderr,
+              "avd: no scan worker available for \"%s\" - reporting no "
+              "verdict (hardened workers never fall back to the daemon)\n",
+              path);
+      scan_unavailable(sha256_hex, out);
+      return;
+    }
     scan_core(fd, path, sha256_hex, pid, on_demand, out, owner_uid_out);
     return;
   }
@@ -3696,16 +4084,18 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
   scan_unavailable(sha256_hex, out);
 }
 
-/* With hardened workers, push a small scan through EVERY worker before avd
- * serves anything. A seccomp gap on this libc (a syscall the filter does
- * not list) would otherwise surface as "no verdict" on live scans; here it
- * is a loud startup failure. 0 = fine (or nothing to test). */
-static int scanproc_selftest(void) {
+/* Push a small scan through one worker. A seccomp gap on this libc (a
+ * syscall the filter does not list) would otherwise surface as "no
+ * verdict" on live scans; this makes it a loud failure instead. `sp` need
+ * not be in the pool yet. 0 = the worker answered with a complete verdict. */
+static int scanproc_probe(struct scanproc *sp, const char *label) {
   static const char body[] = "avd scan worker self-test\n";
-  int fd;
+  struct scanproc_req req;
+  struct scanproc_resp resp;
+  struct timespec dl;
+  size_t held = 0;
+  int fd, rc;
 
-  if (!scanprocs || !avd_scan_procs_harden)
-    return 0;
   fd = memfd_create("avd-selftest", MFD_CLOEXEC);
   if (fd < 0 || write(fd, body, sizeof(body) - 1) != (ssize_t)sizeof(body) - 1) {
     fprintf(stderr, "avd: scan worker self-test: no memfd: %s\n",
@@ -3714,48 +4104,215 @@ static int scanproc_selftest(void) {
       close(fd);
     return -1;
   }
-  for (int i = 0; i < scanproc_n; i++) {
-    struct scanproc_req req;
-    struct scanproc_resp resp;
-    struct timespec dl;
-    size_t held = 0;
-    int rc;
+  clock_gettime(CLOCK_MONOTONIC, &dl);
+  dl.tv_sec += 30;
+  memset(&req, 0, sizeof(req));
+  req.magic = SCANPROC_MAGIC;
+  req.on_demand = 1;
+  req.deadline_sec = (int64_t)dl.tv_sec;
+  req.deadline_nsec = (int64_t)dl.tv_nsec;
+  snprintf(req.path, sizeof(req.path), "selftest");
+  rc = scanproc_roundtrip(sp, fd, &req, &resp, &held, &dl);
+  close(fd);
+  if (held)
+    yara_snapshot_release(held);
+  /* Any valid, complete verdict passes: a custom rule in the rules
+   * directory may legitimately match the probe text. What fails is a dead
+   * worker, a broken reply or an incomplete scan. */
+  if (rc != SCANPROC_RT_OK || !scanproc_resp_valid(&resp) || resp.incomplete) {
+    fprintf(stderr,
+            "avd: hardened scan worker %s failed its self-test scan (rc=%d) - "
+            "the seccomp filter probably blocks a syscall the probe "
+            "reached\n",
+            label, rc);
+    return -1;
+  }
+  return 0;
+}
 
-    clock_gettime(CLOCK_MONOTONIC, &dl);
-    dl.tv_sec += 30;
-    memset(&req, 0, sizeof(req));
-    req.magic = SCANPROC_MAGIC;
-    req.on_demand = 1;
-    req.deadline_sec = (int64_t)dl.tv_sec;
-    req.deadline_nsec = (int64_t)dl.tv_nsec;
-    snprintf(req.path, sizeof(req.path), "selftest");
-    if (lseek(fd, 0, SEEK_SET) != 0) {
-      fprintf(stderr,
-              "avd: scan worker self-test: cannot rewind the probe: %s - "
-              "refusing to start\n",
-              strerror(errno));
-      close(fd);
-      return -1;
-    }
-    rc = scanproc_roundtrip(&scanprocs[i], fd, &req, &resp, &held, &dl);
-    if (held)
-      yara_snapshot_release(held);
-    /* Any valid, complete verdict passes: a custom rule in the rules
-     * directory may legitimately match the probe text. What fails is a
-     * dead worker, a broken reply or an incomplete scan. */
-    if (rc != SCANPROC_RT_OK || !scanproc_resp_valid(&resp) ||
-        resp.incomplete) {
-      fprintf(stderr,
-              "avd: hardened scan worker %d failed its self-test scan "
-              "(rc=%d) - the seccomp filter probably blocks a syscall the "
-              "probe reached; refusing to start\n",
-              i, rc);
-      close(fd);
+/* With hardened workers, probe EVERY worker before avd serves anything.
+ * 0 = fine (or nothing to test). */
+static int scanproc_selftest(void) {
+  if (!scanprocs || !avd_scan_procs_harden)
+    return 0;
+  for (int i = 0; i < scanproc_n; i++) {
+    char label[16];
+
+    if (!scanprocs[i].alive)
+      continue;
+    snprintf(label, sizeof(label), "%d", i);
+    if (scanproc_probe(&scanprocs[i], label) != 0) {
+      fprintf(stderr, "avd: refusing to start\n");
       return -1;
     }
   }
-  close(fd);
   return 0;
+}
+
+/* The respawn thread: builds replacements for retired workers.
+ * Spawns draw on a token bucket (a burst of SCANPROC_RESPAWN_BURST, one
+ * more every SCANPROC_RESPAWN_REFILL_SEC), so a file that kills every
+ * worker it reaches costs a bounded number of forks per minute, and
+ * after a failed spawn it waits SCANPROC_RESPAWN_RETRY_SEC. */
+static void scanproc_deadline_after(struct timespec *ts, long sec) {
+  clock_gettime(CLOCK_MONOTONIC, ts);
+  ts->tv_sec += sec;
+}
+
+static void *scanproc_respawn_main(void *arg) {
+  /* An all-zero timespec means "no deadline" to scanproc_remaining_ns(),
+   * so start in the past, not at zero. */
+  struct timespec last_refill, not_before = {1, 0};
+  int tokens = SCANPROC_RESPAWN_BURST;
+
+  (void)arg;
+  prctl(PR_SET_NAME, "avd-respawn");
+  clock_gettime(CLOCK_MONOTONIC, &last_refill);
+
+  pthread_mutex_lock(&scanproc_lock);
+  while (scanproc_respawn_run) {
+    struct timespec now;
+    struct scanproc *slot = NULL;
+    struct scanproc fresh;
+    bool ok;
+
+    for (int i = 0; i < scanproc_n; i++) {
+      if (!scanprocs[i].alive && scanprocs[i].respawn_wanted &&
+          !scanprocs[i].spawning) {
+        slot = &scanprocs[i];
+        break;
+      }
+    }
+    if (!slot) {
+      /* Nothing to build. Wake at least once a second to notice a worker
+       * that died while idle: nobody would find out until a scan picked
+       * it, and a pool that is silently dead looks healthy. */
+      struct scanproc *dead[AVD_SCAN_PROCS_MAX];
+      int ndead = 0;
+      struct timespec nap;
+
+      for (int i = 0; i < scanproc_n && ndead < AVD_SCAN_PROCS_MAX; i++) {
+        struct pollfd pf = {.fd = scanprocs[i].pidfd, .events = POLLIN};
+
+        if (scanprocs[i].alive && !scanprocs[i].busy &&
+            poll(&pf, 1, 0) > 0) {
+          scanprocs[i].busy = true; /* claim it like a scan would */
+          dead[ndead++] = &scanprocs[i];
+        }
+      }
+      if (ndead) {
+        pthread_mutex_unlock(&scanproc_lock);
+        for (int i = 0; i < ndead; i++)
+          scanproc_retire(dead[i], "exited while idle", 0);
+        pthread_mutex_lock(&scanproc_lock);
+        continue;
+      }
+      scanproc_deadline_after(&nap, 1);
+      pthread_cond_timedwait(&scanproc_respawn_cv, &scanproc_lock, &nap);
+      continue;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    while (now.tv_sec - last_refill.tv_sec >= SCANPROC_RESPAWN_REFILL_SEC) {
+      last_refill.tv_sec += SCANPROC_RESPAWN_REFILL_SEC;
+      if (tokens < SCANPROC_RESPAWN_BURST)
+        tokens++;
+    }
+    if (tokens == 0 || scanproc_remaining_ns(&not_before, &now) > 0) {
+      struct timespec until = not_before;
+
+      if (tokens == 0) {
+        struct timespec refill = last_refill;
+
+        refill.tv_sec += SCANPROC_RESPAWN_REFILL_SEC;
+        if (refill.tv_sec > until.tv_sec ||
+            (refill.tv_sec == until.tv_sec && refill.tv_nsec > until.tv_nsec))
+          until = refill;
+      }
+      pthread_cond_timedwait(&scanproc_respawn_cv, &scanproc_lock, &until);
+      continue;
+    }
+    tokens--;
+    slot->spawning = true;
+    slot->respawn_wanted = false;
+    pthread_mutex_unlock(&scanproc_lock);
+
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.fd = fresh.pidfd = -1;
+    ok = scanproc_spawn(&fresh, avd_scan_procs_harden != 0) == 0;
+    if (ok && avd_scan_procs_harden) {
+      char label[32];
+
+      snprintf(label, sizeof(label), "pid %d", (int)fresh.pid);
+      if (scanproc_probe(&fresh, label) != 0) {
+        scanproc_pidfd_kill(fresh.pidfd);
+        close(fresh.fd);
+        scanproc_pidfd_wait(fresh.pidfd, 2000);
+        close(fresh.pidfd);
+        ok = false;
+      }
+    }
+
+    pthread_mutex_lock(&scanproc_lock);
+    slot->spawning = false;
+    if (ok && scanproc_respawn_run) {
+      slot->pid = fresh.pid;
+      slot->fd = fresh.fd;
+      slot->pidfd = fresh.pidfd;
+      slot->busy = false;
+      slot->alive = true;
+      scanproc_alive++;
+      scanproc_handoff_idle_locked();
+      fprintf(stderr, "avd: scan worker pid %d started; %d worker(s) alive\n",
+              (int)fresh.pid, scanproc_alive);
+    } else if (ok) {
+      /* Shutting down: do not leave a worker nobody will stop. */
+      scanproc_pidfd_kill(fresh.pidfd);
+      close(fresh.fd);
+      scanproc_pidfd_wait(fresh.pidfd, 2000);
+      close(fresh.pidfd);
+    } else {
+      slot->respawn_wanted = true;
+      scanproc_deadline_after(&not_before, SCANPROC_RESPAWN_RETRY_SEC);
+      fprintf(stderr, "avd: could not replace a scan worker; retrying\n");
+    }
+  }
+  pthread_mutex_unlock(&scanproc_lock);
+  return NULL;
+}
+
+/* Start the respawn thread. Call once, after scanproc_init(). 0 on
+ * success or when there is no pool. */
+static int scanproc_respawn_start(void) {
+  int rc;
+
+  if (!scanprocs || scanproc_respawn_joined)
+    return 0;
+  pthread_mutex_lock(&scanproc_lock);
+  scanproc_respawn_run = true;
+  pthread_mutex_unlock(&scanproc_lock);
+  rc = pthread_create(&scanproc_respawn_tid, NULL, scanproc_respawn_main, NULL);
+  if (rc != 0) {
+    pthread_mutex_lock(&scanproc_lock);
+    scanproc_respawn_run = false;
+    pthread_mutex_unlock(&scanproc_lock);
+    fprintf(stderr, "avd: cannot start the scan worker respawn thread: %s\n",
+            strerror(rc));
+    return -1;
+  }
+  scanproc_respawn_joined = true;
+  return 0;
+}
+
+static void scanproc_respawn_stop(void) {
+  if (!scanproc_respawn_joined)
+    return;
+  pthread_mutex_lock(&scanproc_lock);
+  scanproc_respawn_run = false;
+  pthread_cond_broadcast(&scanproc_respawn_cv);
+  pthread_mutex_unlock(&scanproc_lock);
+  pthread_join(scanproc_respawn_tid, NULL);
+  scanproc_respawn_joined = false;
 }
 
 /* Stop idle workers at shutdown: closing the socket ends the worker's
@@ -3763,18 +4320,24 @@ static int scanproc_selftest(void) {
  * and the joined worker/fanotify threads), so none is busy. */
 static void scanproc_shutdown(void) {
   pid_t pids[AVD_SCAN_PROCS_MAX];
+  int pidfds[AVD_SCAN_PROCS_MAX];
   int fds[AVD_SCAN_PROCS_MAX];
   int n = 0;
 
   if (!scanprocs)
     return;
 
+  /* No replacements while we are tearing the pool down. */
+  scanproc_respawn_stop();
+
   pthread_mutex_lock(&scanproc_lock);
   for (int i = 0; i < scanproc_n && n < AVD_SCAN_PROCS_MAX; i++) {
     if (scanprocs[i].alive && !scanprocs[i].busy) {
       scanprocs[i].alive = false;
+      scanprocs[i].respawn_wanted = false;
       pids[n] = scanprocs[i].pid;
       fds[n] = scanprocs[i].fd;
+      pidfds[n] = scanprocs[i].pidfd;
       n++;
       scanproc_alive--;
     }
@@ -3783,22 +4346,19 @@ static void scanproc_shutdown(void) {
     scanproc_fail_waiters_locked();
   pthread_mutex_unlock(&scanproc_lock);
 
+  /* Closing the socket ends the worker's loop. */
   for (int i = 0; i < n; i++)
     close(fds[i]);
   for (int i = 0; i < n; i++) {
-    int t;
-
-    for (t = 0; t < 100; t++) {
-      if (waitpid(pids[i], NULL, WNOHANG) != 0)
-        break;
-      usleep(10000);
+    if (!scanproc_pidfd_wait(pidfds[i], 1000)) {
+      scanproc_pidfd_kill(pidfds[i]);
+      scanproc_reap(pidfds[i], pids[i]);
     }
-    if (t == 100) {
-      kill(pids[i], SIGKILL);
-      scanproc_reap(pids[i]);
-    }
+    close(pidfds[i]);
   }
   scanproc_reap_pending();
+  /* Anything still running dies with the supervisor. */
+  scanproc_sup_stop();
 }
 
 /*
@@ -6271,6 +6831,8 @@ int main(int argc, char **argv) {
   if (scanproc_init(avd_scan_procs) != 0)
     return 1;
   if (scanproc_selftest() != 0)
+    return 1;
+  if (scanproc_respawn_start() != 0 && avd_scan_procs_harden)
     return 1;
 
   sock = nl_socket_alloc();
