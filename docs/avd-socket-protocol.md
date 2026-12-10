@@ -249,13 +249,20 @@ it gets there.
     socket, executes, forks, signals, mounts or changes limits; `mmap` is
     private mappings only. It is built from the build host's own syscall
     numbers, so the aarch64 binary carries the aarch64 filter. avd refuses
-    to start if the user does not exist, if a worker does not report
-    ready after hardening, or if a self-test scan through every worker
-    fails (a gap in the allowlist on an unusual libc shows up here, at
-    startup, not as "no verdict" on live scans). Known limits: workers are
-    still not respawned; a compromised worker can forge log lines on
-    stdout/stderr; and the daemon itself still runs with its full root
-    capabilities.
+    to start if the user does not exist, if `VmData` cannot be read (so no
+    data limit could be set), if a worker does not report ready after
+    hardening, or if a self-test scan through every worker fails. The
+    self-test is a small in-memory probe: it catches a syscall the filter
+    blocks on the paths that probe reaches (read, hashing, YARA), not every
+    gap other inputs could expose on live scans - the probe is too short to
+    produce a TLSH digest, for one. Known limits: workers are still not
+    respawned, and once the last one is gone the daemon scans in-process
+    as root; a compromised worker can forge log lines on stdout/stderr
+    (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
+    writes fail, so the logs are dropped); a compromised worker can `stat`
+    paths that `nobody` may search, because the filter cannot see the path
+    given to `newfstatat`/`statx`; and the daemon itself still runs with
+    its full root capabilities.
   - *The request is bounded - with caveats.* A request has
     `AVD_SCAN_TIMEOUT_SECS` from when it arrived (kernel-triggered) or
     started (the other paths). If no worker is free by then the scan

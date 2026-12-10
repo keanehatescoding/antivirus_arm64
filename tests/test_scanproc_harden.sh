@@ -49,6 +49,16 @@ PKG_CONFIG="${PKG_CONFIG:-pkg-config}"
 "$PKG_CONFIG" --exists libnl-genl-3.0 yara 2>/dev/null \
     || skip "libnl-genl-3.0 and yara dev packages not found"
 getent passwd nobody >/dev/null || skip "no 'nobody' user to drop to"
+# Every dependency the later layers need is probed HERE, before any test has
+# run, so that a missing one is a clean skip and a later compile error cannot
+# turn a recorded failure into a skip.
+printf '#include <fuzzy.h>\nint main(void) { char h[FUZZY_MAX_RESULT]; return fuzzy_hash_buf((const unsigned char *)"x", 1, h); }\n' \
+    > "$BUILD_DIR/fuzzy_probe.c"
+# shellcheck disable=SC2046 # pkg-config output is meant to word-split
+cc $("$PKG_CONFIG" --cflags fuzzy 2>/dev/null) "$BUILD_DIR/fuzzy_probe.c" \
+    -o "$BUILD_DIR/fuzzy_probe" \
+    $("$PKG_CONFIG" --libs fuzzy 2>/dev/null || echo -lfuzzy) >/dev/null 2>&1 \
+    || skip "libfuzzy (ssdeep) dev package not found (libfuzzy-dev / ssdeep)"
 
 FAIL=0
 pass() { echo "  PASS: $1"; }
@@ -66,10 +76,33 @@ static int run(int which) {
   int sv[2], st;
   pid_t pid;
 
+  int logfd = -1;
+
   if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0)
     return -1000;
+  if (which == 12) {
+    /* stdout is a regular file, as with `avd > file` */
+    char tmpl[] = "/tmp/av_harden_log.XXXXXX";
+
+    logfd = mkstemp(tmpl);
+    if (logfd < 0) {
+      close(sv[0]);
+      close(sv[1]);
+      return -1002;
+    }
+    unlink(tmpl);
+  }
   pid = fork();
+  if (pid < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    if (logfd >= 0)
+      close(logfd);
+    return -1001;
+  }
   if (pid == 0) {
+    if (logfd >= 0 && dup2(logfd, 1) < 0)
+      _exit(70);
     struct sp_config c = {.uid = 65534, .gid = 65534, .data_limit = 512UL << 20,
                           .ipc_fd = sv[1], .parent = getppid()};
     char b[8];
@@ -99,12 +132,26 @@ static int run(int which) {
     case 10: syscall(__NR_setuid, 0); break;
     case 11: mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN,
                   -1, 0); break;
+    case 12: /* RLIMIT_FSIZE=0 on a regular-file stdout: EFBIG, not SIGXFSZ */
+      if (write(1, "log line\n", 9) == -1 && errno == EFBIG)
+        _exit(0);
+      _exit(56);
     }
     _exit(55); /* reaching here means the syscall was NOT refused */
   }
-  waitpid(pid, &st, 0);
+  while (waitpid(pid, &st, 0) < 0) {
+    if (errno != EINTR) {
+      close(sv[0]);
+      close(sv[1]);
+      if (logfd >= 0)
+        close(logfd);
+      return -1003;
+    }
+  }
   close(sv[0]);
   close(sv[1]);
+  if (logfd >= 0)
+    close(logfd);
   return WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st);
 }
 
@@ -113,12 +160,13 @@ int main(void) {
       "allowed set works",   "openat",           "MAP_SHARED|MAP_ANONYMOUS",
       "write to IPC fd",     "send on other fd", "kill",
       "socket",              "execve",           "write, fd with high bits set",
-      "setrlimit",           "setuid(0)",        "MAP_GROWSDOWN"};
+      "setrlimit",           "setuid(0)",        "MAP_GROWSDOWN",
+      "log write to a regular-file stdout survives (EFBIG, no SIGXFSZ)"};
   int bad = 0;
 
   for (int i = 0; i < (int)(sizeof(name) / sizeof(name[0])); i++) {
     int r = run(i);
-    int ok = i == 0 ? r == 0 : r == -SIGSYS;
+    int ok = (i == 0 || i == 12) ? r == 0 : r == -SIGSYS;
 
     printf("%s %s (result %d)\n", ok ? "PASS:" : "FAIL:", name[i], r);
     bad += !ok;
@@ -132,12 +180,20 @@ if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" "$BUILD_DIR/filter.c" -o "$BUILD_DIR/filt
     cat "$BUILD_DIR/cc1.log"
     fail "filter test did not compile"
 else
+    "$BUILD_DIR/filter" >"$BUILD_DIR/filter.out" 2>&1
+    FILTER_RC=$?
     while IFS= read -r line; do
         case "$line" in
             PASS:*) pass "${line#PASS: }" ;;
             *) fail "${line#FAIL: }" ;;
         esac
-    done < <("$BUILD_DIR/filter" 2>&1)
+    done <"$BUILD_DIR/filter.out"
+    # a harness that died before printing anything must not pass silently
+    if [ "$FILTER_RC" -ne 0 ]; then
+        fail "filter harness exited with status $FILTER_RC"
+        tail -5 "$BUILD_DIR/filter.out"
+    fi
+    [ -s "$BUILD_DIR/filter.out" ] || fail "filter harness printed no results"
 fi
 
 # ----------------------------------------------------------- layers 2 and 3
@@ -280,30 +336,36 @@ open(p, "wb").write(d)
 EOF
 
 # shellcheck disable=SC2046 # pkg-config output is meant to word-split
+WORKERS_BUILT=1
 if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 yara) \
         "$BUILD_DIR/workers.c" "$AVD_DIR/sha256.c" "$AVD_DIR/tlsh_core.c" \
         "$AVD_DIR/tlsh_shim.c" -o "$BUILD_DIR/workers" \
         $("$PKG_CONFIG" --libs libnl-genl-3.0 yara) -lfuzzy -lpthread -lm \
         2>"$BUILD_DIR/cc2.log"; then
-    grep -E "error|fuzzy" "$BUILD_DIR/cc2.log" | head -5
-    skip "could not build the worker harness (is libfuzzy-dev installed?)"
+    # dependencies were probed up front, so this is a real build failure
+    grep -E "error" "$BUILD_DIR/cc2.log" | head -5
+    fail "could not build the worker harness"
+    WORKERS_BUILT=0
 fi
 
-"$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
-    "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
-    "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
-    "$BUILD_DIR/nosec_elf.bin" >"$BUILD_DIR/workers.out" 2>"$BUILD_DIR/workers.err"
-WORKERS_RC=$?
-while IFS= read -r line; do
-    case "$line" in
-        PASS:*) pass "${line#PASS: }" ;;
-        FAIL:*) fail "${line#FAIL: }" ;;
-    esac
-done <"$BUILD_DIR/workers.out"
-# a harness that died early prints few or no lines; that must not pass
-if [ "$WORKERS_RC" -ne 0 ]; then
-    fail "worker harness exited with status $WORKERS_RC"
-    tail -8 "$BUILD_DIR/workers.err"
+if [ "$WORKERS_BUILT" -eq 1 ]; then
+    "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+        "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+        "$BUILD_DIR/nosec_elf.bin" >"$BUILD_DIR/workers.out" 2>"$BUILD_DIR/workers.err"
+    WORKERS_RC=$?
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/workers.out"
+    # a harness that died early prints few or no lines; that must not pass
+    if [ "$WORKERS_RC" -ne 0 ]; then
+        fail "worker harness exited with status $WORKERS_RC"
+        tail -8 "$BUILD_DIR/workers.err"
+    fi
+
 fi
 
 echo

@@ -29,9 +29,15 @@
  *   7 seccomp filter, last
  * sp_harden() returns 0, or the number of the step that failed (errno kept).
  *
- * Known residual exposure, on purpose: the worker may write() to fds 1 and 2
- * because scan_core() logs from the worker. A compromised worker can
- * therefore forge log lines. Moving logging into the reply removes it.
+ * Known residual exposure, on purpose:
+ *  - the worker may write() to fds 1 and 2 because scan_core() logs from the
+ *    worker, so a compromised worker can forge log lines. Moving logging into
+ *    the reply removes it. If stdout/stderr is a regular file, RLIMIT_FSIZE=0
+ *    makes those writes fail (EFBIG), so worker logs are dropped there.
+ *  - newfstatat()/statx() are allowed because libc's fstat() is
+ *    newfstatat(fd, "", AT_EMPTY_PATH); a seccomp filter cannot see the path
+ *    string, so a compromised worker can also stat paths that its dropped
+ *    identity (nobody) may search. It cannot open or read them.
  */
 
 #ifndef AV_SCANPROC_HARDEN_H
@@ -124,7 +130,8 @@ static const long sp_allow_nr[] = {
     __NR_fstat,
 #endif
 #ifdef __NR_newfstatat
-    __NR_newfstatat, /* fstat() is this with AT_EMPTY_PATH on newer libcs */
+    __NR_newfstatat, /* fstat() is this with AT_EMPTY_PATH on newer libcs;
+                        the path is not filterable, see the header comment */
 #endif
 #ifdef __NR_fstatfs
     __NR_fstatfs,
@@ -348,8 +355,14 @@ static inline int sp_harden(const struct sp_config *c) {
     return SP_STEP_CREDS;
   }
 
-  /* 1: limits. No core dumps (they would write a file as the new uid's
-   * cwd rights), no file creation, few descriptors. */
+  /* 1: limits. No core dumps, no file growth, few descriptors.
+   * RLIMIT_FSIZE=0 makes a write() to a regular-file stdout/stderr fail
+   * with EFBIG - but by default it raises SIGXFSZ, which would kill the
+   * worker on its first log line. Ignore the signal so the write simply
+   * fails: logs are lost in that setup, the worker survives. (Pipes,
+   * sockets and the journal are unaffected.) */
+  if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
+    return SP_STEP_RLIMIT;
   if (setrlimit(RLIMIT_CORE, &zero) != 0 || setrlimit(RLIMIT_FSIZE, &zero) != 0 ||
       setrlimit(RLIMIT_NOFILE, &nofile) != 0)
     return SP_STEP_RLIMIT;

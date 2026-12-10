@@ -3090,11 +3090,19 @@ static int scanproc_init(int want) {
     memset(&hc, 0, sizeof(hc));
     hc.uid = pw->pw_uid;
     hc.gid = pw->pw_gid;
-    /* RLIMIT_AS would count YARA's whole-file mappings; RLIMIT_DATA does
-     * not. If VmData is unreadable leave the limit off rather than guess. */
-    hc.data_limit = scanproc_vmdata_bytes()
-                        ? scanproc_vmdata_bytes() + SCANPROC_DATA_HEADROOM_BYTES
-                        : 0;
+    /* RLIMIT_DATA caps what a compromised worker can allocate. If VmData
+     * cannot be read there is no base to add the headroom to, and a worker
+     * with no data cap must not report "hardened": refuse to start. */
+    rlim_t vmdata = scanproc_vmdata_bytes();
+
+    if (!vmdata) {
+      fprintf(stderr,
+              "avd: AVD_SCAN_PROCS_HARDEN=1 but VmData cannot be read from "
+              "/proc/self/status - refusing to start scan workers without a "
+              "data limit\n");
+      return -1;
+    }
+    hc.data_limit = vmdata + SCANPROC_DATA_HEADROOM_BYTES;
     hcp = &hc;
   }
   scanprocs = calloc((size_t)want, sizeof(*scanprocs));
@@ -3721,17 +3729,26 @@ static int scanproc_selftest(void) {
     req.deadline_sec = (int64_t)dl.tv_sec;
     req.deadline_nsec = (int64_t)dl.tv_nsec;
     snprintf(req.path, sizeof(req.path), "selftest");
-    if (lseek(fd, 0, SEEK_SET) != 0)
-      break;
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+      fprintf(stderr,
+              "avd: scan worker self-test: cannot rewind the probe: %s - "
+              "refusing to start\n",
+              strerror(errno));
+      close(fd);
+      return -1;
+    }
     rc = scanproc_roundtrip(&scanprocs[i], fd, &req, &resp, &held, &dl);
     if (held)
       yara_snapshot_release(held);
+    /* Any valid, complete verdict passes: a custom rule in the rules
+     * directory may legitimately match the probe text. What fails is a
+     * dead worker, a broken reply or an incomplete scan. */
     if (rc != SCANPROC_RT_OK || !scanproc_resp_valid(&resp) ||
-        resp.verdict != AV_VERDICT_CLEAN || resp.incomplete) {
+        resp.incomplete) {
       fprintf(stderr,
               "avd: hardened scan worker %d failed its self-test scan "
-              "(rc=%d) - the seccomp filter probably blocks a syscall this "
-              "libc uses; refusing to start\n",
+              "(rc=%d) - the seccomp filter probably blocks a syscall the "
+              "probe reached; refusing to start\n",
               i, rc);
       close(fd);
       return -1;
