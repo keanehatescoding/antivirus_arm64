@@ -2733,7 +2733,13 @@ record:
  * cannot take the daemon down with it. Retired workers are not
  * replaced yet (respawning from a multithreaded daemon needs a
  * pre-thread supervisor, a later step); once every worker is gone,
- * scans fall back to running in the daemon so the AV does not go blind.
+ * scans fall back to running in the daemon so the AV does not go blind
+ * - EXCEPT with AVD_SCAN_PROCS_HARDEN=1, where that fallback would run
+ * untrusted-file parsing as root in the daemon and undo the hardening
+ * (an attacker who repeatedly crashes workers could force exactly
+ * that). Hardened mode therefore reports no verdict instead, and
+ * refuses to start at all with AVD_SCAN_PROCS=0, which would be the
+ * in-process path from the outset.
  *
  * scanproc_init() must run before the first pthread_create(): forking
  * from a multithreaded process is only safe up to exec, and the workers
@@ -3074,8 +3080,22 @@ static int scanproc_init(int want) {
   const struct sp_config *hcp = NULL;
   int i;
 
-  if (want <= 0)
+  if (want <= 0) {
+    /* Hardening with no workers would be a lie: every scan would run
+     * in-process as root, the exact exposure #102 exists to remove.
+     * Refuse, like every other unmet hardened prerequisite (missing
+     * user, unreadable VmData, failed self-test). */
+    if (avd_scan_procs_harden) {
+      fprintf(stderr,
+              "avd: AVD_SCAN_PROCS_HARDEN=1 but AVD_SCAN_PROCS=%d - refusing "
+              "to start: with no workers, scans would run in-process as "
+              "root. Set AVD_SCAN_PROCS=N (>= 1) or unset "
+              "AVD_SCAN_PROCS_HARDEN\n",
+              want);
+      return -1;
+    }
     return 0;
+  }
   if (avd_scan_procs_harden) {
     const char *user = getenv("AVD_SCAN_PROCS_USER");
     struct passwd *pw = getpwnam(user && *user ? user : "nobody");
@@ -3387,7 +3407,11 @@ static void scanproc_retire(struct scanproc *sp, const char *why,
   fprintf(stderr,
           "avd: scan worker pid %d retired (%s); %d worker(s) left%s\n",
           (int)pid, why, left,
-          left == 0 ? " - falling back to in-process scanning" : "");
+          left == 0 ? (avd_scan_procs_harden
+                           ? " - hardened mode: scans will report no verdict "
+                             "until avd is restarted (never in-process as root)"
+                           : " - falling back to in-process scanning")
+                    : "");
 }
 
 #define SCANPROC_RT_OK 0
@@ -3563,7 +3587,9 @@ static void scan_unavailable(const char *sha256_hex, struct scan_result *out) {
 }
 
 /* scan_core() in a worker process when the pool is up, in-process
- * otherwise. Same contract as scan_core(), plus: `deadline`
+ * otherwise - except in hardened mode (AVD_SCAN_PROCS_HARDEN=1), which
+ * never scans in-process: a drained pool reports no verdict instead.
+ * Same contract as scan_core(), plus: `deadline`
  * (CLOCK_MONOTONIC, NULL = avd_scan_timeout_secs from now) bounds the
  * whole request. Waiting for a free worker ends there, the worker
  * itself is given the deadline and sizes its YARA timeout from what is
@@ -3587,6 +3613,19 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
   int rc;
 
   if (!scanprocs) {
+    /* Unreachable in hardened mode via main() (scanproc_init() refuses
+     * HARDEN=1 with no workers started), but the invariant "hardened
+     * means never scan as root in-process" is enforced here too rather
+     * than relying on every caller having come through that path. */
+    if (avd_scan_procs_harden) {
+      *owner_uid_out = (uid_t)-1;
+      fprintf(stderr,
+              "avd: no scan worker pool but hardening requested for \"%s\" - "
+              "reporting no verdict (not scanning in-process as root)\n",
+              path);
+      scan_unavailable(sha256_hex, out);
+      return;
+    }
     scan_core(fd, path, sha256_hex, pid, on_demand, out, owner_uid_out);
     return;
   }
@@ -3619,6 +3658,20 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
     return;
   }
   if (rc == SCANPROC_CO_NONE) {
+    /* Every worker is gone. Unhardened pools fall back to in-process
+     * scanning so the AV does not go blind; hardened pools must not -
+     * that fallback is root parsing of untrusted files, and an attacker
+     * able to crash workers (the very parser bugs hardening confines)
+     * could drain the pool deliberately to reach it. Report no verdict
+     * instead and let the caller's fail-open/fail-closed policy apply. */
+    if (avd_scan_procs_harden) {
+      fprintf(stderr,
+              "avd: no hardened scan worker left for \"%s\" - reporting no "
+              "verdict (not scanning in-process as root)\n",
+              path);
+      scan_unavailable(sha256_hex, out);
+      return;
+    }
     scan_core(fd, path, sha256_hex, pid, on_demand, out, owner_uid_out);
     return;
   }
