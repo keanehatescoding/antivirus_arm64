@@ -1585,10 +1585,22 @@ static int write_quarantine_meta(int qdirfd, const char *name,
  * 0) or by root, with no group/other write access unless the sticky
  * bit excuses it when allow_sticky_ww is set - see
  * dir_hierarchy_trusted() for how the flag differs between final and
- * ancestor components). Returns 0 if trusted, -1 (error printed)
- * otherwise. */
+ * ancestor components).
+ *
+ * One further exception, for ANCESTORS only (is_ancestor): group-write
+ * is tolerated on a directory owned by uid 0 AND gid 0 (other-write is
+ * never tolerated this way). Stock Fedora 43 Cloud ships "/" as
+ * drwxrwxr-x root:root (image-builder umask 0002), and without this
+ * avd cannot start its control socket or quarantine there. It relies
+ * on Linux's convention that gid 0 has no non-root members, so
+ * group-write by gid 0 is root-equivalent. That assumption does NOT
+ * hold on BSD (gid 0 is wheel) or in OpenShift-style containers
+ * (arbitrary non-root uids with primary gid 0); avd is Linux/systemd
+ * only, and anything that targets such an environment must revisit
+ * this. The final component (socket parent, quarantine dir) never gets
+ * the exception. Returns 0 if trusted, -1 (error printed) otherwise. */
 static int trust_one_component(const char *label, const char *comp,
-                               bool allow_sticky_ww) {
+                               bool allow_sticky_ww, bool is_ancestor) {
   struct stat st;
   uid_t euid = geteuid();
 
@@ -1614,7 +1626,9 @@ static int trust_one_component(const char *label, const char *comp,
     return -1;
   }
   if ((st.st_mode & (S_IWGRP | S_IWOTH)) &&
-      (!allow_sticky_ww || !(st.st_mode & S_ISVTX))) {
+      (!allow_sticky_ww || !(st.st_mode & S_ISVTX)) &&
+      !(is_ancestor && (st.st_mode & (S_IWGRP | S_IWOTH)) == S_IWGRP &&
+        st.st_uid == 0 && st.st_gid == 0)) {
     fprintf(stderr,
             "avd: %s \"%s\" is writable by other users%s - refusing to use a directory other users can modify\n",
             label, comp,
@@ -1678,7 +1692,13 @@ static int dir_hierarchy_trusted(const char *label, const char *dir,
     buf[--len] = '\0';
   /* "/" itself is an ancestor of everything: sticky-tolerant, like
    * all non-final components. (In practice root-owned 555/755.) */
-  if (trust_one_component(label, "/", true) != 0)
+  if (len == 1) {
+    /* The directory IS "/": it is the final component, so it gets the
+     * caller's policy and never the ancestor exception (a socket in
+     * "/" with "/" group-writable must stay refused). */
+    return trust_one_component(label, "/", allow_sticky_ww, false);
+  }
+  if (trust_one_component(label, "/", true, true) != 0)
     return -1;
   /* Every deeper prefix ending at a component boundary, shallow
    * first. Consecutive slashes yield empty segments, skipped. The
@@ -1695,7 +1715,8 @@ static int dir_hierarchy_trusted(const char *label, const char *dir,
       saved = buf[i];
       buf[i] = '\0';
       r = trust_one_component(label, buf,
-                              is_final ? allow_sticky_ww : true);
+                              is_final ? allow_sticky_ww : true,
+                              !is_final);
       buf[i] = saved;
       if (r != 0)
         return -1;
