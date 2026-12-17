@@ -245,12 +245,117 @@ static void scan(const char *path, struct scan_result *r) {
   close(fd);
 }
 
+static int alive_now(void) {
+  int n;
+
+  pthread_mutex_lock(&scanproc_lock);
+  n = scanproc_alive;
+  pthread_mutex_unlock(&scanproc_lock);
+  return n;
+}
+
+static int wait_alive(int want, int secs) {
+  for (int t = 0; t < secs * 20; t++) {
+    if (alive_now() == want)
+      return 1;
+    usleep(50000);
+  }
+  return alive_now() == want;
+}
+
+/* Wait until every slot holds a live worker that is none of `old`. */
+static int wait_replaced(const pid_t *old, int nold, int secs) {
+  for (int t = 0; t < secs * 20; t++) {
+    int ok = 1;
+
+    pthread_mutex_lock(&scanproc_lock);
+    for (int i = 0; i < scanproc_n; i++) {
+      if (!scanprocs[i].alive)
+        ok = 0;
+      for (int k = 0; k < nold; k++)
+        if (scanprocs[i].pid == old[k])
+          ok = 0;
+    }
+    pthread_mutex_unlock(&scanproc_lock);
+    if (ok)
+      return 1;
+    usleep(50000);
+  }
+  return 0;
+}
+
+static double now_s(void) {
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* uid != 0, no capabilities at all, NoNewPrivs and a seccomp filter. */
+static int worker_hardened(pid_t pid) {
+  char v[128], a[64] = "x", b[64] = "x", c[64] = "x", nnp[16] = "x",
+                  sec[16] = "x";
+  unsigned u[4] = {0};
+
+  if (field(pid, "Uid:", v, sizeof(v)) != 0)
+    return 0;
+  sscanf(v, "%u %u %u %u", &u[0], &u[1], &u[2], &u[3]);
+  field(pid, "CapEff:", a, sizeof(a));
+  field(pid, "CapPrm:", b, sizeof(b));
+  field(pid, "CapBnd:", c, sizeof(c));
+  field(pid, "NoNewPrivs:", nnp, sizeof(nnp));
+  field(pid, "Seccomp:", sec, sizeof(sec));
+  return u[0] && u[1] && u[2] && !strcmp(a, "0000000000000000") &&
+         !strcmp(b, "0000000000000000") && !strcmp(c, "0000000000000000") &&
+         !strcmp(nnp, "1") && !strcmp(sec, "2");
+}
+
+static int is_plain(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "plain");
+}
+
+/* Unhardened pool: respawn works, and with no worker left the daemon still
+ * scans in-process (the AV must not go blind). */
+static int plain_main(char **argv) {
+  struct scan_result r;
+  int bad = 0;
+
+  avd_scan_procs_harden = 0;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  bad += check("plain: scanproc_init() succeeds", scanproc_init(2) == 0);
+  bad += check("plain: respawn thread starts", scanproc_respawn_start() == 0);
+  if (!scanprocs)
+    return 1;
+  {
+    pid_t old = scanprocs[0].pid;
+
+    kill(old, SIGKILL);
+    bad += check("plain: a killed idle worker is replaced",
+                 wait_replaced(&old, 1, 15) && alive_now() == 2);
+  }
+  scan(argv[4], &r);
+  bad += check("plain: scan works through the new pool",
+               r.verdict == AV_VERDICT_CLEAN && !r.incomplete && !r.unavailable);
+  kill(scanproc_sup_pid, SIGKILL);
+  bad += check("plain: pool drains when the supervisor dies", wait_alive(0, 10));
+  scan(argv[9], &r);
+  bad += check("plain: with no worker the daemon still scans in-process",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
 int main(int argc, char **argv) {
   struct scan_result r;
   int bad = 0;
 
   if (argc < 9)
     return 2;
+  if (is_plain(argc, argv))
+    return plain_main(argv);
   avd_scan_procs_harden = 1;
   if (load_rules(argv[1]) != 0)
     return 2;
@@ -259,6 +364,7 @@ int main(int argc, char **argv) {
   bad += check("scanproc_init() succeeds with hardening on",
                scanproc_init(2) == 0);
   bad += check("self-test scan passes in every worker", scanproc_selftest() == 0);
+  bad += check("respawn thread starts", scanproc_respawn_start() == 0);
   if (!scanprocs)
     return 1;
 
@@ -311,6 +417,50 @@ int main(int argc, char **argv) {
                r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable &&
                    strstr(r.rule_name, "No_Section_Headers") != NULL);
   bad += check("every worker survived all of the above", scanproc_alive == 2);
+
+  /* Respawn: kill both idle workers; the pool must rebuild itself with
+   * workers that are as hardened as the originals. */
+  {
+    pid_t old[2] = {scanprocs[0].pid, scanprocs[1].pid};
+    int fresh = 1;
+
+    kill(old[0], SIGKILL);
+    kill(old[1], SIGKILL);
+    bad += check("killed idle workers are replaced",
+                 wait_replaced(old, 2, 20) && alive_now() == 2);
+    for (int i = 0; i < 2; i++) {
+      char what[96];
+
+      if (scanprocs[i].pid == old[0] || scanprocs[i].pid == old[1])
+        fresh = 0;
+      snprintf(what, sizeof(what), "replacement worker %d is fully hardened", i);
+      bad += check(what, worker_hardened(scanprocs[i].pid));
+    }
+    bad += check("replacements are new processes", fresh);
+    scan(argv[4], &r);
+    bad += check("scan works through the replacement pool",
+                 r.verdict == AV_VERDICT_CLEAN && !r.incomplete &&
+                     !r.unavailable);
+    scan(argv[9], &r);
+    bad += check("replacement workers still convict",
+                 r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+  }
+
+  /* Fail closed: with the supervisor gone the workers die with it and no
+   * replacement can be built. A hardened daemon must not scan the file
+   * itself - it reports no verdict, within the request deadline. */
+  {
+    double t0;
+
+    avd_scan_timeout_secs = 2;
+    kill(scanproc_sup_pid, SIGKILL);
+    bad += check("pool drains when the supervisor dies", wait_alive(0, 10));
+    t0 = now_s();
+    scan(argv[9], &r);
+    bad += check("hardened with an empty pool: no verdict, not an in-process scan",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS);
+    bad += check("...and it gives up by the request deadline", now_s() - t0 < 6.0);
+  }
   scanproc_shutdown();
   return bad != 0;
 }
@@ -354,12 +504,27 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
         "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
         "$BUILD_DIR/nosec_elf.bin" >"$BUILD_DIR/workers.out" 2>"$BUILD_DIR/workers.err"
     WORKERS_RC=$?
+    "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+        "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+        "$BUILD_DIR/nosec_elf.bin" plain >"$BUILD_DIR/plain.out" 2>"$BUILD_DIR/plain.err"
+    PLAIN_RC=$?
     while IFS= read -r line; do
         case "$line" in
             PASS:*) pass "${line#PASS: }" ;;
             FAIL:*) fail "${line#FAIL: }" ;;
         esac
     done <"$BUILD_DIR/workers.out"
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/plain.out"
+    if [ "$PLAIN_RC" -ne 0 ]; then
+        fail "unhardened worker harness exited with status $PLAIN_RC"
+        tail -8 "$BUILD_DIR/plain.err"
+    fi
     # a harness that died early prints few or no lines; that must not pass
     if [ "$WORKERS_RC" -ne 0 ]; then
         fail "worker harness exited with status $WORKERS_RC"

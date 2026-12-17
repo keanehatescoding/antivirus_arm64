@@ -255,9 +255,11 @@ it gets there.
     self-test is a small in-memory probe: it catches a syscall the filter
     blocks on the paths that probe reaches (read, hashing, YARA), not every
     gap other inputs could expose on live scans - the probe is too short to
-    produce a TLSH digest, for one. Known limits: workers are still not
-    respawned, and once the last one is gone the daemon scans in-process
-    as root; a compromised worker can forge log lines on stdout/stderr
+    produce a TLSH digest, for one. With hardening on, the daemon never
+    scans in-process: while no worker is alive a request waits for a
+    replacement until its deadline and then reports no verdict. Known
+    limits: the supervisor (below) stays root, but it only forks workers
+    on request from the daemon and parses no files; a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
     writes fail, so the logs are dropped); a compromised worker can `stat`
     paths that `nobody` may search, because the filter cannot see the path
@@ -278,28 +280,43 @@ it gets there.
     YARA's timeout is never below one second, so when roughly a second or
     less is left when YARA starts - as always happens with
     `AVD_SCAN_TIMEOUT_SECS=1`, a scan that keeps going can reach the
-    deadline first and cost the worker its life; with no respawn yet, a
-    sustained run of such requests can drain the pool). A worker
+    deadline first and cost the worker its life; replacements are rate
+    limited, so a sustained run of such requests can leave the pool short). A worker
     still silent at the deadline, including during hashing, which has no
     timeout of its own, is killed and retired. Two more caveats: (1) once
-    the last worker has been retired, a request that still has time left
-    is scanned in the daemon, and that scan does not enforce the
+    the last worker has been retired, an unhardened request that still
+    has time left is scanned in the daemon, and that scan does not enforce the
     remaining deadline - it uses the plain `AVD_SCAN_TIMEOUT_SECS` YARA
     timeout; (2) retiring a worker is synchronous: the kill is normally
     reaped in milliseconds, but a worker stuck in uninterruptible I/O can
     hold the caller for up to about two more seconds. A client's own
     timeout (such as `avctl`'s) should therefore leave a few seconds of
     headroom over `AVD_SCAN_TIMEOUT_SECS`.
+  - *Workers are replaced.* A small supervisor process, forked before the
+    daemon has any thread, forks every worker (the first ones too) and
+    hands the daemon each worker's socket and a pidfd; a daemon thread
+    asks it for a replacement whenever a worker is retired or is found to
+    have exited while idle (checked about once a second). Replacements
+    are rate limited - a burst of 8, then one every 5 s, and a retry
+    delay of 1 s after a failure - so a file that kills every worker it
+    reaches costs a bounded number of forks, not a fork storm. In
+    hardened mode a replacement must report ready and pass the same probe
+    scan as the originals before it takes requests. Replacements start
+    from the rules and corpora loaded at daemon start, as the original
+    workers did; avd does not reload them at runtime. If the supervisor
+    dies, its workers die with it and no replacement is possible: hardened
+    mode then reports no verdict for every scan, and unhardened mode scans
+    in the daemon. Needs Linux 5.3+ (`pidfd_open`).
   - *A scan with no verdict* (worker crashed, replied malformed data,
-    missed the request's deadline, or no worker was free in time) is never reported as clean. The kernel gets
+    missed the request's deadline, or no worker was free in time - or, with `AVD_SCAN_PROCS_HARDEN=1`, none was alive) is never reported as clean. The kernel gets
     `AV_VERDICT_UNAVAILABLE`, so its fail-open/fail-closed daemon policy
     applies (a kernel too old to send file identity does not understand
     it and still gets the fail-open `CLEAN`); `SCAN` returns
     `INCOMPLETE`; the fanotify gate applies `AVD_FANOTIFY_FAIL_CLOSED`.
     It is not written to `VERDICTS RECENT`, which only holds verdicts.
     The file is never re-scanned in the daemon, and a worker that failed
-    is killed and retired (not respawned yet; with none left, scans run
-    in the daemon again).
+    is killed, retired and replaced (unhardened mode scans in the daemon
+    while none is alive; hardened mode never does).
   - *YARA snapshot budget.* The worker asks the daemon for bytes when it
     knows the snapshot size and is about to allocate, after SHA-256 -
     not when the request is sent, since two large scans can otherwise
