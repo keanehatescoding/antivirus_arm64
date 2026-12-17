@@ -249,15 +249,20 @@ it gets there.
     socket, executes, forks, signals, mounts or changes limits; `mmap` is
     private mappings only. It is built from the build host's own syscall
     numbers, so the aarch64 binary carries the aarch64 filter. avd refuses
-    to start if the user does not exist, if `VmData` cannot be read (so no
-    data limit could be set), if a worker does not report ready after
+    to start if `AVD_SCAN_PROCS` is `0` (hardening with no workers would
+    scan in-process as root from the outset), if the user does not exist,
+    if `VmData` cannot be read (so no data limit could be set), if a
+    worker does not report ready after
     hardening, or if a self-test scan through every worker fails. The
     self-test is a small in-memory probe: it catches a syscall the filter
     blocks on the paths that probe reaches (read, hashing, YARA), not every
     gap other inputs could expose on live scans - the probe is too short to
     produce a TLSH digest, for one. Known limits: workers are still not
-    respawned, and once the last one is gone the daemon scans in-process
-    as root; a compromised worker can forge log lines on stdout/stderr
+    respawned, and once the last hardened worker is gone scans report no
+    verdict instead of falling back to scanning in-process as root (an
+    unhardened pool does fall back that way - hardened mode must not, or
+    draining the pool by crashing parsers would force the daemon back to
+    root parsing of untrusted files); a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
     writes fail, so the logs are dropped); a compromised worker can `stat`
     paths that `nobody` may search, because the filter cannot see the path
@@ -283,7 +288,8 @@ it gets there.
     still silent at the deadline, including during hashing, which has no
     timeout of its own, is killed and retired. Two more caveats: (1) once
     the last worker has been retired, a request that still has time left
-    is scanned in the daemon, and that scan does not enforce the
+    is scanned in the daemon (unhardened pools only - a hardened pool
+    reports no verdict instead, see above), and that scan does not enforce the
     remaining deadline - it uses the plain `AVD_SCAN_TIMEOUT_SECS` YARA
     timeout; (2) retiring a worker is synchronous: the kill is normally
     reaped in milliseconds, but a worker stuck in uninterruptible I/O can
@@ -298,8 +304,8 @@ it gets there.
     `INCOMPLETE`; the fanotify gate applies `AVD_FANOTIFY_FAIL_CLOSED`.
     It is not written to `VERDICTS RECENT`, which only holds verdicts.
     The file is never re-scanned in the daemon, and a worker that failed
-    is killed and retired (not respawned yet; with none left, scans run
-    in the daemon again).
+    is killed and retired (not respawned yet; with none left, unhardened
+    scans run in the daemon again, hardened scans report no verdict).
   - *YARA snapshot budget.* The worker asks the daemon for bytes when it
     knows the snapshot size and is about to allocate, after SHA-256 -
     not when the request is sent, since two large scans can otherwise
@@ -308,8 +314,9 @@ it gets there.
     the worker reports the snapshot freed; that notification releases it
     before the later fuzzy/TLSH stages, which need no snapshot. A failed
     worker's share is returned only once the process has actually exited.
-  - Workers still run as root in this version; this is the boundary the
-    privilege drop builds on (#102).
+  - Workers run as root unless `AVD_SCAN_PROCS_HARDEN=1` (above), which
+    drops them to an unprivileged uid under seccomp before their first
+    request (#102).
 - **`avd` must already be registered with the kernel module for the
   control socket to exist at all** - `main()` in `avd.c` still exits
   before starting the control socket if `genl_connect()`/

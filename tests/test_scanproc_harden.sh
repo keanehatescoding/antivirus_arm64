@@ -14,7 +14,11 @@
 #   3. end to end through scan_dispatch(): clean files (text, random, empty,
 #      an ELF, a 40 MB file) come back CLEAN, and an ELF without section
 #      headers is convicted by the shipped rules, i.e. the worker's logging
-#      and the whole YARA path work under the filter
+#      and the whole YARA path work under the filter. Also: HARDEN=1 with
+#      no workers is refused at startup, and once every hardened worker is
+#      gone scans report no verdict instead of falling back to scanning
+#      in-process as root (which an attacker draining the pool by crashing
+#      parsers could otherwise force)
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -256,6 +260,10 @@ int main(int argc, char **argv) {
     return 2;
   load_fuzzy_corpus(argv[2]);
   load_tlsh_corpus(argv[3]);
+  /* Hardening with no workers would scan in-process as root from the
+   * outset - refuse to start, like every other unmet prerequisite. */
+  bad += check("scanproc_init(0) refuses hardened mode with no workers",
+               scanproc_init(0) != 0);
   bad += check("scanproc_init() succeeds with hardening on",
                scanproc_init(2) == 0);
   bad += check("self-test scan passes in every worker", scanproc_selftest() == 0);
@@ -311,6 +319,24 @@ int main(int argc, char **argv) {
                r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable &&
                    strstr(r.rule_name, "No_Section_Headers") != NULL);
   bad += check("every worker survived all of the above", scanproc_alive == 2);
+
+  /* Pool drain: kill every worker (as a parser crash would) and scan
+   * until checkout reports none left. Every scan must report no verdict;
+   * the text file below would come back CLEAN-and-complete if dispatch
+   * fell back to scanning in-process as root, which hardened mode must
+   * never do - otherwise draining the pool by crashing parsers would
+   * force the daemon back to root parsing of untrusted files. */
+  for (int i = 0; i < scanproc_n; i++)
+    kill(scanprocs[i].pid, SIGKILL);
+  for (int i = 0; i < 3; i++) {
+    char what[160];
+
+    scan(argv[4], &r);
+    snprintf(what, sizeof(what),
+             "drained hardened pool: scan %d reports no verdict (never in-process)", i);
+    bad += check(what, r.unavailable && r.incomplete);
+  }
+  bad += check("pool is drained (no worker alive)", scanproc_alive == 0);
   scanproc_shutdown();
   return bad != 0;
 }
