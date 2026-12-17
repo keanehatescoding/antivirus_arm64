@@ -101,6 +101,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1579,6 +1580,19 @@ static int write_quarantine_meta(int qdirfd, const char *name,
   return 0;
 }
 
+/* True when `path` carries an extended POSIX access ACL, or when that
+ * cannot be ruled out. With an ACL present, stat() reports the ACL mask
+ * as the group bits, so a root:root directory can look like a plain 0775
+ * while a named user or group in the ACL can still replace entries in
+ * it. A trivial ACL is not stored as an xattr, so "no xattr" means the
+ * mode bits are the whole story. Fails closed: any error other than
+ * "no such attribute" or "no xattr support" counts as an ACL. */
+static bool dir_has_posix_acl(const char *path) {
+  if (lgetxattr(path, "system.posix_acl_access", NULL, 0) >= 0)
+    return true;
+  return !(errno == ENODATA || errno == ENOTSUP);
+}
+
 /* Trust policy for one existing path component: lstat (never stat, so
  * a symlink is seen rather than followed), must be a real directory
  * owned by the daemon's own euid (avd runs as root, so in practice uid
@@ -1597,7 +1611,10 @@ static int write_quarantine_meta(int qdirfd, const char *name,
  * hold on BSD (gid 0 is wheel) or in OpenShift-style containers
  * (arbitrary non-root uids with primary gid 0); avd is Linux/systemd
  * only, and anything that targets such an environment must revisit
- * this. The final component (socket parent, quarantine dir) never gets
+ * this. The exception is also withheld when the directory has an
+ * extended POSIX ACL (dir_has_posix_acl()), since an ACL can grant a
+ * non-root user write access without any non-root member of gid 0. The
+ * final component (socket parent, quarantine dir) never gets
  * the exception. Returns 0 if trusted, -1 (error printed) otherwise. */
 static int trust_one_component(const char *label, const char *comp,
                                bool allow_sticky_ww, bool is_ancestor) {
@@ -1628,7 +1645,7 @@ static int trust_one_component(const char *label, const char *comp,
   if ((st.st_mode & (S_IWGRP | S_IWOTH)) &&
       (!allow_sticky_ww || !(st.st_mode & S_ISVTX)) &&
       !(is_ancestor && (st.st_mode & (S_IWGRP | S_IWOTH)) == S_IWGRP &&
-        st.st_uid == 0 && st.st_gid == 0)) {
+        st.st_uid == 0 && st.st_gid == 0 && !dir_has_posix_acl(comp))) {
     fprintf(stderr,
             "avd: %s \"%s\" is writable by other users%s - refusing to use a directory other users can modify\n",
             label, comp,

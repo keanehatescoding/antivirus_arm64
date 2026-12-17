@@ -29,11 +29,13 @@ BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_dirtrust.XXXXXX")" || exit 1
 cleanup() { rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
 
-awk '/^static int trust_one_component\(/ {in_body=1} in_body{print} in_body && /^}/{exit}' \
+awk '/^static bool dir_has_posix_acl\(/ {in_body=1} in_body{print} in_body && /^}/{exit}' \
     "$AVD" > "$BUILD_DIR/func.inc"
+awk '/^static int trust_one_component\(/ {in_body=1} in_body{print} in_body && /^}/{exit}' \
+    "$AVD" >> "$BUILD_DIR/func.inc"
 awk '/^static int dir_hierarchy_trusted\(/ {in_body=1} in_body{print} in_body && /^}/{exit}' \
     "$AVD" >> "$BUILD_DIR/func.inc"
-if ! grep -q S_IWGRP "$BUILD_DIR/func.inc" || ! grep -q dir_hierarchy_trusted "$BUILD_DIR/func.inc"; then
+if ! grep -q posix_acl "$BUILD_DIR/func.inc" || ! grep -q S_IWGRP "$BUILD_DIR/func.inc" || ! grep -q dir_hierarchy_trusted "$BUILD_DIR/func.inc"; then
     echo "FAIL: could not extract trust_one_component()/dir_hierarchy_trusted() from $AVD"
     exit 1
 fi
@@ -49,11 +51,35 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "func.inc"
 
+/* "acl <dir>": give <dir> an extended access ACL naming uid 65534 with
+ * rwx and a rwx mask, so stat() still shows 0775 root:root. Exit 0 on
+ * success, 3 when the filesystem cannot hold ACLs (caller skips). */
+static int set_named_user_acl(const char *dir) {
+  struct { unsigned short tag, perm; unsigned int id; } e[] = {
+      {0x01, 7, 0xffffffffu}, /* USER_OBJ  */
+      {0x02, 7, 65534},       /* USER      */
+      {0x04, 5, 0xffffffffu}, /* GROUP_OBJ */
+      {0x10, 7, 0xffffffffu}, /* MASK      */
+      {0x20, 5, 0xffffffffu}, /* OTHER     */
+  };
+  unsigned char buf[4 + sizeof e];
+  unsigned int ver = 2;
+
+  memcpy(buf, &ver, 4);
+  memcpy(buf + 4, e, sizeof e);
+  if (setxattr(dir, "system.posix_acl_access", buf, sizeof buf, 0) != 0)
+    return (errno == ENOTSUP || errno == EPERM) ? 3 : 2;
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "acl") == 0)
+    return set_named_user_acl(argv[2]);
   /* "hier <fixture-root> <path> <sticky_ok>": chroot into the fixture so
    * "/" is a directory with controlled owner/mode, then run the whole
    * chain check on <path> (as the final component's caller would). */
@@ -146,6 +172,35 @@ check_hier refused "chain / itself with / 0775 root:root (final component)" 0775
 check_hier refused "chain / itself with / 0775 root:root, no sticky allowance" 0775 0 0 / 0
 check_hier trusted "chain / itself with / 0755 root:root"                 0755 0 0 /
 check_hier refused "chain /sub with / 0775 root:65534"                    0775 0 65534 /sub
+
+# A named-user ACL keeps the directory looking like 0775 root:root but
+# lets a non-root user replace entries, so the exception must not apply.
+# Skipped when the fixture filesystem cannot hold ACLs.
+check_acl() {
+    local want="$1" desc="$2" anc="$3"
+    local d="$FIX/a$((n++))" rc
+    if ! { mkdir "$d" && chown 0:0 "$d" && chmod 0775 "$d"; }; then
+        echo "  FAIL: fixture setup for: $desc"; FAIL=$((FAIL+1)); return
+    fi
+    "$BUILD_DIR/harness" acl "$d"
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+        echo "  SKIP: $desc (filesystem has no POSIX ACL support)"; return
+    elif [ "$rc" -ne 0 ]; then
+        echo "  FAIL: could not set ACL for: $desc (rc=$rc)"; FAIL=$((FAIL+1)); return
+    fi
+    "$BUILD_DIR/harness" "$d" "$anc" 1 2>/dev/null
+    rc=$?
+    if { [ "$want" = trusted ] && [ "$rc" -eq 0 ]; } ||
+       { [ "$want" = refused ] && [ "$rc" -eq 1 ]; }; then
+        echo "  PASS: $desc"; PASS=$((PASS+1))
+    else
+        echo "  FAIL: $desc (want $want, rc=$rc)"; FAIL=$((FAIL+1))
+    fi
+}
+
+check_acl refused "0775 root:root ancestor with a named-user ACL"   1
+check_acl refused "0775 root:root final with a named-user ACL"      0
 
 echo
 echo "dir trust: $PASS passed, $FAIL failed"
