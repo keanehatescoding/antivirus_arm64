@@ -255,9 +255,13 @@ it gets there.
     self-test is a small in-memory probe: it catches a syscall the filter
     blocks on the paths that probe reaches (read, hashing, YARA), not every
     gap other inputs could expose on live scans - the probe is too short to
-    produce a TLSH digest, for one. With hardening on, the daemon never
-    scans in-process: while no worker is alive a request waits for a
-    replacement until its deadline and then reports no verdict. Known
+    produce a TLSH digest, for one. Hardening applies to the worker pool,
+    so `AVD_SCAN_PROCS_HARDEN=1` alone is not enough: `AVD_SCAN_PROCS`
+    must also be a positive number. With the default `AVD_SCAN_PROCS=0`
+    there is no pool, and the daemon still scans in-process as root. With
+    a pool and hardening on, the daemon never scans in-process: while no
+    worker is alive a request waits for a replacement until its deadline
+    and then reports no verdict. Known
     limits: the supervisor (below) stays root, but it only forks workers
     on request from the daemon and parses no files; a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
@@ -306,7 +310,10 @@ it gets there.
     workers did; avd does not reload them at runtime. If the supervisor
     dies, its workers die with it and no replacement is possible: hardened
     mode then reports no verdict for every scan, and unhardened mode scans
-    in the daemon. Needs Linux 5.3+ (`pidfd_open`).
+    in the daemon. A hardened replacement that cannot be probed because
+    retired workers still hold the snapshot budget is kept and probed
+    again for up to 30 s, not killed as faulty. Needs Linux 5.3+
+    (`pidfd_open`).
   - *A scan with no verdict* (worker crashed, replied malformed data,
     missed the request's deadline, or no worker was free in time - or, with `AVD_SCAN_PROCS_HARDEN=1`, none was alive) is never reported as clean. The kernel gets
     `AV_VERDICT_UNAVAILABLE`, so its fail-open/fail-closed daemon policy

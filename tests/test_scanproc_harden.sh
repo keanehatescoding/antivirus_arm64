@@ -363,6 +363,10 @@ int main(int argc, char **argv) {
   load_tlsh_corpus(argv[3]);
   bad += check("scanproc_init() succeeds with hardening on",
                scanproc_init(2) == 0);
+  /* A half-built pool has unstarted slots (pid 0); the kill blocks below
+   * must never signal one - kill(0, ...) hits our own process group. */
+  if (bad)
+    return 1;
   bad += check("self-test scan passes in every worker", scanproc_selftest() == 0);
   bad += check("respawn thread starts", scanproc_respawn_start() == 0);
   if (!scanprocs)
@@ -459,7 +463,16 @@ int main(int argc, char **argv) {
     scan(argv[9], &r);
     bad += check("hardened with an empty pool: no verdict, not an in-process scan",
                  r.unavailable && r.verdict != AV_VERDICT_MALICIOUS);
-    bad += check("...and it gives up by the request deadline", now_s() - t0 < 6.0);
+    {
+      double waited = now_s() - t0;
+
+      /* Lower bound: the request must queue for a replacement until its
+       * 2 s deadline, not give up the moment the pool is empty. Upper
+       * bound: it must not hang. */
+      bad += check("...and it waits for a replacement until the deadline",
+                   waited >= 1.5);
+      bad += check("...and it gives up by the request deadline", waited < 6.0);
+    }
   }
   scanproc_shutdown();
   return bad != 0;
