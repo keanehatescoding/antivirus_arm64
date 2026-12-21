@@ -797,15 +797,23 @@ static void *reduced_thread(void *arg) {
           linkat(fd, "", AT_FDCWD, q, AT_EMPTY_PATH) == 0);
     check("kept CAP_FOWNER: fchmod a file avd does not own",
           fchmod(fd, 0600) == 0);
-    /* RESTORE puts set-gid for a foreign group and set-uid back, then
-     * fchown()s: both bits must survive (CAP_FSETID). */
-    check("kept CAP_FSETID: set-gid for a foreign group is kept",
-          fchmod(fd, 06755) == 0 && fstat(fd, &st) == 0 &&
-              (st.st_mode & 06000) == 06000);
+    /* fchown() strips set-uid on a regular file whatever the caller
+     * holds (chown_common() always sets ATTR_KILL_SUID), and set-gid too
+     * when group-execute is set. So a restore must fchown() first and
+     * fchmod() the original mode back after. Pinned here because it is
+     * the reason for that order, not a capability. */
+    check("fchown() strips set-uid even with every kept capability",
+          fchmod(fd, 06755) == 0 &&
+              fchown(fd, NOBODY + 1, NOBODY + 1) == 0 &&
+              fstat(fd, &st) == 0 && !(st.st_mode & S_ISUID));
     check("kept CAP_CHOWN: fchown to another owner",
-          fchown(fd, NOBODY + 1, NOBODY + 1) == 0);
-    check("...and the set-uid/set-gid bits survive the fchown",
-          fstat(fd, &st) == 0 && (st.st_mode & 06000) == 06000);
+          fstat(fd, &st) == 0 && st.st_uid == NOBODY + 1 &&
+              st.st_gid == NOBODY + 1);
+    /* ...then the mode: set-gid for a group avd is not in survives
+     * fchmod() only with CAP_FSETID (in_group_or_capable()). */
+    check("kept CAP_FSETID: fchmod keeps set-uid and a foreign set-gid",
+          fchmod(fd, 06755) == 0 && fstat(fd, &st) == 0 &&
+              (st.st_mode & 07777) == 06755);
     close(fd);
   }
   snprintf(q, sizeof(q), "%s/restored", userdir);

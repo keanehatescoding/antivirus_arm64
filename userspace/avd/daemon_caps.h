@@ -26,9 +26,12 @@
  *   CAP_FOWNER          quarantine: fchmodat()/link a file avd does not
  *                       own, unlink from a sticky directory (/tmp);
  *                       RESTORE: fchmod() the original mode back
- *   CAP_FSETID          RESTORE: without it fchown() strips set-uid and
- *                       fchmod() drops a set-gid bit for a foreign group,
- *                       so a restored binary would not be the original
+ *   CAP_FSETID          RESTORE: without it fchmod() silently drops a
+ *                       set-gid bit for a group avd is not in, so a
+ *                       restored binary would not be the original. (It
+ *                       cannot save set-uid across fchown() - the kernel
+ *                       always strips that - so the mode has to be set
+ *                       after the owner.)
  *   CAP_KILL            stopping a scan worker through its pidfd - the
  *                       worker runs as AVD_SCAN_PROCS_USER, not root
  *   CAP_NET_ADMIN       every verdict avd sends av.ko: its genl ops are
