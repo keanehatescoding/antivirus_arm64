@@ -5291,6 +5291,41 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
   write_all(fd, "END\n", 4);
 }
 
+/* Gives the quarantined file (open as `qfd`) its original owner, then
+ * its original mode - in that order. The kernel strips set-uid on every
+ * chown of a regular file, whatever the caller holds (chown_common() sets
+ * ATTR_KILL_SUID unconditionally), and set-gid too when group-execute is
+ * set; mode-then-owner restored a set-uid binary without its set-uid bit.
+ *
+ * Both act on the already-open fd, NOT chown()/chmod() of
+ * meta->original_path after rename() - a path-based call done AFTER the
+ * file is reachable at original_path has a TOCTOU: anything with write
+ * access to that path's parent directory could swap in a symlink between
+ * the rename() succeeding and the call, and chown() follows symlinks -
+ * letting that attacker redirect a root-run chown() to an arbitrary
+ * target of their choosing. The fd always names the exact inode opened
+ * earlier, before the file is reachable at original_path at all.
+ *
+ * A failed fchown() is not fatal: the file keeps whatever owner it has -
+ * root, when the quarantine had to copy rather than link it. Its
+ * set-uid/set-gid bits are then NOT put back, which would turn a user's
+ * set-uid file into a set-uid-root one. Returns -1 only if fchmod()
+ * fails. `dest` is for the log line. */
+static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
+                                  const char *dest) {
+  mode_t mode = meta->original_mode;
+
+  if (fchown(qfd, meta->original_uid, meta->original_gid) != 0) {
+    fprintf(stderr,
+            "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
+            "will be restored under its current owner, without "
+            "set-uid/set-gid)\n",
+            dest, strerror(errno));
+    mode &= ~(mode_t)(S_ISUID | S_ISGID);
+  }
+  return fchmod(qfd, mode) == 0 ? 0 : -1;
+}
+
 static void cmd_quarantine_restore(int fd, const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
@@ -5365,27 +5400,11 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       return;
     }
 
-    if (fchmod(qfd, meta.original_mode) != 0) {
+    if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
       close(qfd);
       send_err(fd, "chmod failed");
       return;
     }
-
-    /* fchown() on the already-open fd, NOT chown(meta.original_path,
-     * ...) after rename() - a path-based chown() done AFTER the file
-     * is reachable at meta.original_path has a TOCTOU: anything with
-     * write access to that path's parent directory could swap in a
-     * symlink between the rename() succeeding and the chown() call,
-     * and chown() follows symlinks - letting that attacker redirect a
-     * root-run chown() to an arbitrary target of their choosing.
-     * fchown() on this fd is immune: it always acts on the exact
-     * inode opened above, and happens before the file is reachable at
-     * meta.original_path at all, so there is nothing left to swap. */
-    if (fchown(qfd, meta.original_uid, meta.original_gid) != 0)
-      fprintf(stderr,
-              "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
-              "will be restored under avd's own uid/gid instead)\n",
-              dest, strerror(errno));
 
     if (rename(dest, meta.original_path) != 0) {
       /* Leave it chmod'd/chown'd back to original but still under

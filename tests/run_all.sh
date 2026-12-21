@@ -91,6 +91,12 @@ echo "### test_quarantine_meta_overlong.sh (sidecar field-injection / truncation
 "$REPO_ROOT/tests/test_quarantine_meta_overlong.sh" || FAIL=1
 
 echo
+echo "### test_quarantine_restore_mode.sh (RESTORE keeps set-uid: owner first, then mode) ###"
+# Pure userspace: extracts restore_owner_and_mode() from avd.c and checks
+# a restored set-uid/set-gid file keeps its bits.
+"$REPO_ROOT/tests/test_quarantine_restore_mode.sh" || FAIL=1
+
+echo
 echo "### test_scanproc_harden.sh (scan-worker privilege drop + seccomp, #102) ###"
 # Needs root (changes uid, drops capabilities): runs under the pkexec
 # elevation above on aarch64, and skips itself on an unprivileged host.
