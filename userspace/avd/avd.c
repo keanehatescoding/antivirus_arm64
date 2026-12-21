@@ -2930,6 +2930,15 @@ static bool scanproc_sup_gone;
  * which includes this file, leaves the stop off and reads the flag. */
 static volatile sig_atomic_t scanproc_sup_lost;
 static bool scanproc_exit_on_sup_lost;
+/* ...except while a fail-closed fanotify exec gate runs (main() sets this
+ * before the respawn thread starts, and clears it if the gate then does not
+ * come up). Stopping avd would close the gate: pending exec events would be
+ * released as allowed and gated mounts left ungated until the restart. With
+ * AVD_FANOTIFY_FAIL_CLOSED=1 the operator chose denial over availability,
+ * so avd stays up and every scan, hence every gated exec, is refused until
+ * it is restarted by hand. Read and written with __ATOMIC_SEQ_CST, as is
+ * scanproc_sup_lost: see scanproc_sup_loss_release(). */
+static bool scanproc_sup_loss_hold;
 static uint32_t scanproc_sup_seq; /* last SPAWN request number; one thread */
 
 /* A caller waiting for a worker. Waiters form a FIFO and a returning
@@ -3592,7 +3601,7 @@ static int scanproc_init(int want) {
   /* A previous scanproc_shutdown() left the abort flag set. */
   __atomic_store_n(&scanproc_sup_abort, false, __ATOMIC_RELEASE);
   scanproc_sup_gone = false;
-  scanproc_sup_lost = 0;
+  __atomic_store_n(&scanproc_sup_lost, 0, __ATOMIC_SEQ_CST);
   if (want <= 0) {
     /* Hardening applies to the worker pool: with no pool every scan would
      * run in-process as root, the exposure #102 exists to remove. Refuse,
@@ -4503,8 +4512,14 @@ static int scanproc_probe_waiting(struct scanproc *sp, const char *label,
     rc = scanproc_probe(sp, label, held);
     if (rc != SCANPROC_PROBE_NOBUDGET)
       return rc;
-    if (scanproc_pidfd_wait(sp->pidfd, 1000) || scanproc_sup_aborted())
-      return -1; /* the worker died, or the daemon is shutting down */
+    /* One second between attempts, in slices so shutdown is noticed
+     * within SCANPROC_SUP_SLICE_MS. */
+    for (int w = 0; w < 1000; w += SCANPROC_SUP_SLICE_MS) {
+      if (scanproc_sup_aborted())
+        return -1; /* the daemon is shutting down */
+      if (scanproc_pidfd_wait(sp->pidfd, SCANPROC_SUP_SLICE_MS))
+        return -1; /* the worker died */
+    }
   }
   fprintf(stderr,
           "avd: scan worker %s: snapshot budget stayed in use by retired "
@@ -4530,18 +4545,41 @@ static void scanproc_check_sup_locked(void) {
                     "replaced; scans run in the daemon once none is left\n");
     return;
   }
+  /* Flag first, then look at the hold: paired with the store-then-load
+   * in scanproc_sup_loss_release(), one side always sees the other. */
+  __atomic_store_n(&scanproc_sup_lost, 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&scanproc_sup_loss_hold, __ATOMIC_SEQ_CST)) {
+    fprintf(stderr,
+            "avd: scan supervisor is gone - no hardened worker can be started "
+            "again. A fail-closed exec gate is active, so avd stays up and "
+            "denies rather than release it: restart avd to recover\n");
+    return;
+  }
   fprintf(stderr,
           "avd: scan supervisor is gone - no hardened worker can be started "
           "again; %s\n",
           scanproc_exit_on_sup_lost
               ? "stopping so the service manager restarts avd"
               : "scans report no verdict");
-  scanproc_sup_lost = 1;
   /* Process-directed, as in fanexec_abort(): only the main thread has
    * SIGTERM unblocked, and its handler runs the ordinary shutdown. The exit
    * status, not the signal, is what Restart=on-failure acts on. */
   if (scanproc_exit_on_sup_lost)
     kill(getpid(), SIGTERM);
+}
+
+/* main(): the fail-closed gate it held the stop for did not come up after
+ * all. Drop the hold, and if the supervisor was lost in the meantime, do
+ * the stop the respawn thread skipped. */
+static void scanproc_sup_loss_release(void) {
+  __atomic_store_n(&scanproc_sup_loss_hold, false, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&scanproc_sup_lost, __ATOMIC_SEQ_CST) &&
+      scanproc_exit_on_sup_lost) {
+    fprintf(stderr, "avd: scan supervisor was lost and the exec gate is not "
+                    "running - stopping so the service manager restarts "
+                    "avd\n");
+    kill(getpid(), SIGTERM);
+  }
 }
 
 static void *scanproc_respawn_main(void *arg) {
@@ -7229,6 +7267,10 @@ int main(int argc, char **argv) {
   if (scanproc_selftest() != 0)
     return 1;
   scanproc_exit_on_sup_lost = true;
+  /* fanexec_enabled here means the gate is wanted; fanexec_init() below
+   * says whether it really runs. */
+  if (fanexec_enabled && fanexec_fail_closed)
+    __atomic_store_n(&scanproc_sup_loss_hold, true, __ATOMIC_SEQ_CST);
   if (scanproc_respawn_start() != 0 && avd_scan_procs_harden)
     return 1;
 
@@ -7395,6 +7437,9 @@ int main(int argc, char **argv) {
               "started - shutting down rather than running unprotected\n");
       startup_failed = true;
       atomic_store(&running, 0);
+    } else if (fanexec_fd < 0 &&
+               __atomic_load_n(&scanproc_sup_loss_hold, __ATOMIC_SEQ_CST)) {
+      scanproc_sup_loss_release();
     }
 
     /* poll() first, then receive. nl_recvmsgs_default() cannot be

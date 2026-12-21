@@ -230,6 +230,12 @@ static int field(pid_t pid, const char *key, char *out, size_t n) {
   return -1;
 }
 
+static volatile sig_atomic_t got_term;
+static void on_term(int sig) {
+  (void)sig;
+  got_term = 1;
+}
+
 static int check(const char *what, int ok) {
   printf("%s %s\n", ok ? "PASS:" : "FAIL:", what);
   return !ok;
@@ -316,6 +322,49 @@ static int is_plain(int argc, char **argv) {
   return argc > 10 && !strcmp(argv[10], "plain");
 }
 
+static int is_gate(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "gate");
+}
+
+/* Hardened pool while a fail-closed fanotify exec gate runs (main() sets
+ * scanproc_sup_loss_hold for it). Stopping avd would release the gate's
+ * pending exec events as allowed and leave the mounts ungated until the
+ * restart, so losing the supervisor must be flagged but must NOT stop avd.
+ * If the gate then turns out not to run, main() releases the hold and the
+ * skipped stop happens at that point. */
+static int gate_main(char **argv) {
+  int bad = 0;
+
+  avd_scan_procs_harden = 1;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  signal(SIGTERM, on_term);
+  scanproc_exit_on_sup_lost = true;
+  scanproc_sup_loss_hold = true;
+  bad += check("gate: scanproc_init() succeeds with hardening on",
+               scanproc_init(2) == 0);
+  if (bad || !scanprocs)
+    return 1;
+  bad += check("gate: self-test and respawn thread start",
+               scanproc_selftest() == 0 && scanproc_respawn_start() == 0);
+  kill(scanproc_sup_pid, SIGKILL);
+  bad += check("gate: pool drains when the supervisor dies", wait_alive(0, 10));
+  for (int waited = 0; !scanproc_sup_lost && waited < 50; waited++)
+    usleep(100000);
+  usleep(1500000); /* give a wrong stop time to arrive */
+  bad += check("fail-closed gate: loss is flagged but avd is not stopped",
+               scanproc_sup_lost == 1 && got_term == 0);
+  scanproc_sup_loss_release();
+  for (int waited = 0; !got_term && waited < 20; waited++)
+    usleep(100000);
+  bad += check("gate did not start after all: the skipped stop happens",
+               got_term == 1);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
 /* Unhardened pool: respawn works, and with no worker left the daemon still
  * scans in-process (the AV must not go blind). */
 static int plain_main(char **argv) {
@@ -361,6 +410,8 @@ int main(int argc, char **argv) {
     return 2;
   if (is_plain(argc, argv))
     return plain_main(argv);
+  if (is_gate(argc, argv))
+    return gate_main(argv);
   avd_scan_procs_harden = 1;
   if (load_rules(argv[1]) != 0)
     return 2;
@@ -472,18 +523,21 @@ int main(int argc, char **argv) {
     double t0;
 
     avd_scan_timeout_secs = 2;
+    /* With nothing able to build a worker again, a hardened daemon must
+     * not sit there answering "no verdict" forever: it stops itself with
+     * SIGTERM (main()'s handler turns that into exit 1, and systemd
+     * restarts it). Catch the signal here instead of dying of it. */
+    signal(SIGTERM, on_term);
+    scanproc_exit_on_sup_lost = true;
     kill(scanproc_sup_pid, SIGKILL);
     bad += check("pool drains when the supervisor dies", wait_alive(0, 10));
-    /* With nothing able to build a worker again, a hardened daemon must
-     * not sit there answering "no verdict" forever: it flags the loss, and
-     * main() turns that into exit 1 so systemd restarts it. */
     {
       int waited = 0;
 
-      while (!scanproc_sup_lost && waited++ < 50)
+      while (!got_term && waited++ < 50)
         usleep(100000);
-      bad += check("hardened: supervisor loss is flagged for a restart",
-                   scanproc_sup_lost == 1);
+      bad += check("hardened: supervisor loss stops avd for a restart",
+                   scanproc_sup_lost == 1 && got_term == 1);
     }
     t0 = now_s();
     scan(argv[9], &r);
@@ -548,6 +602,11 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
         "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
         "$BUILD_DIR/nosec_elf.bin" plain >"$BUILD_DIR/plain.out" 2>"$BUILD_DIR/plain.err"
     PLAIN_RC=$?
+    "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+        "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+        "$BUILD_DIR/nosec_elf.bin" gate >"$BUILD_DIR/gate.out" 2>"$BUILD_DIR/gate.err"
+    GATE_RC=$?
     while IFS= read -r line; do
         case "$line" in
             PASS:*) pass "${line#PASS: }" ;;
@@ -560,6 +619,16 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
             FAIL:*) fail "${line#FAIL: }" ;;
         esac
     done <"$BUILD_DIR/plain.out"
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/gate.out"
+    if [ "$GATE_RC" -ne 0 ]; then
+        fail "fail-closed gate harness exited with status $GATE_RC"
+        tail -8 "$BUILD_DIR/gate.err"
+    fi
     if [ "$PLAIN_RC" -ne 0 ]; then
         fail "unhardened worker harness exited with status $PLAIN_RC"
         tail -8 "$BUILD_DIR/plain.err"
