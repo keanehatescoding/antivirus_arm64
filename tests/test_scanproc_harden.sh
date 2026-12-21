@@ -14,7 +14,9 @@
 #   3. end to end through scan_dispatch(): clean files (text, random, empty,
 #      an ELF, a 40 MB file) come back CLEAN, and an ELF without section
 #      headers is convicted by the shipped rules, i.e. the worker's logging
-#      and the whole YARA path work under the filter
+#      and the whole YARA path work under the filter. Hardening with
+#      AVD_SCAN_PROCS=0 is refused at startup, and with no worker alive a
+#      hardened daemon reports no verdict instead of scanning in-process
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -361,6 +363,16 @@ int main(int argc, char **argv) {
     return 2;
   load_fuzzy_corpus(argv[2]);
   load_tlsh_corpus(argv[3]);
+  /* Hardening applies to the pool: with no workers every scan would run
+   * in-process as root, so avd must refuse to start. */
+  bad += check("scanproc_init(0) refuses hardening with no workers",
+               scanproc_init(0) != 0 && !scanprocs);
+  /* And if something did get past that with no pool, dispatch must still
+   * not scan in the daemon: the text file would come back CLEAN and
+   * complete from an in-process scan. */
+  scan(argv[4], &r);
+  bad += check("hardened with no pool: no verdict, not an in-process scan",
+               r.unavailable && r.incomplete);
   bad += check("scanproc_init() succeeds with hardening on",
                scanproc_init(2) == 0);
   /* A half-built pool has unstarted slots (pid 0); the kill blocks below

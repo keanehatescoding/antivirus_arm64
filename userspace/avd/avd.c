@@ -3561,8 +3561,22 @@ static int scanproc_init(int want) {
   pid_t sup;
   int i;
 
-  if (want <= 0)
+  if (want <= 0) {
+    /* Hardening applies to the worker pool: with no pool every scan would
+     * run in-process as root, the exposure #102 exists to remove. Refuse,
+     * like every other unmet hardened prerequisite (missing user,
+     * unreadable VmData, failed self-test). */
+    if (avd_scan_procs_harden) {
+      fprintf(stderr,
+              "avd: AVD_SCAN_PROCS_HARDEN=1 but AVD_SCAN_PROCS=%d - refusing "
+              "to start: with no workers, scans would run in-process as "
+              "root. Set AVD_SCAN_PROCS=N (N >= 1) or unset "
+              "AVD_SCAN_PROCS_HARDEN\n",
+              want);
+      return -1;
+    }
     return 0;
+  }
   if (avd_scan_procs_harden) {
     const char *user = getenv("AVD_SCAN_PROCS_USER");
     struct passwd *pw = getpwnam(user && *user ? user : "nobody");
@@ -4107,7 +4121,9 @@ static void scan_unavailable(const char *sha256_hex, struct scan_result *out) {
  * left when YARA starts (after queueing and hashing), and a worker still
  * silent at the deadline is retired - so queueing behind another scan
  * cannot push the answer past the kernel's reply window.
- * The in-process path ignores it: it has no queue of its own to bound. */
+ * The in-process path ignores it: it has no queue of its own to bound.
+ * With AVD_SCAN_PROCS_HARDEN=1 there is no in-process path: no worker
+ * means no verdict. */
 static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
                           uint32_t pid, bool on_demand,
                           const struct timespec *deadline,
@@ -4124,6 +4140,19 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
   int rc;
 
   if (!scanprocs) {
+    /* Not reachable in hardened mode through main(): scanproc_init()
+     * refuses HARDEN=1 without a pool. Enforced here as well so that
+     * "hardened never scans in the daemon" does not rest on every caller
+     * having gone through that path. */
+    if (avd_scan_procs_harden) {
+      *owner_uid_out = (uid_t)-1;
+      fprintf(stderr,
+              "avd: no scan worker pool for \"%s\" - reporting no verdict "
+              "(hardened mode never scans in the daemon)\n",
+              path);
+      scan_unavailable(sha256_hex, out);
+      return;
+    }
     scan_core(fd, path, sha256_hex, pid, on_demand, out, owner_uid_out);
     return;
   }

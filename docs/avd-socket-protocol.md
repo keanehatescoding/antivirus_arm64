@@ -249,19 +249,17 @@ it gets there.
     socket, executes, forks, signals, mounts or changes limits; `mmap` is
     private mappings only. It is built from the build host's own syscall
     numbers, so the aarch64 binary carries the aarch64 filter. avd refuses
-    to start if the user does not exist, if `VmData` cannot be read (so no
+    to start if `AVD_SCAN_PROCS` is `0` (hardening applies to the worker
+    pool, and with no pool every scan would run in-process as root), if
+    the user does not exist, if `VmData` cannot be read (so no
     data limit could be set), if a worker does not report ready after
     hardening, or if a self-test scan through every worker fails. The
     self-test is a small in-memory probe: it catches a syscall the filter
     blocks on the paths that probe reaches (read, hashing, YARA), not every
     gap other inputs could expose on live scans - the probe is too short to
-    produce a TLSH digest, for one. Hardening applies to the worker pool,
-    so `AVD_SCAN_PROCS_HARDEN=1` alone is not enough: `AVD_SCAN_PROCS`
-    must also be a positive number. With the default `AVD_SCAN_PROCS=0`
-    there is no pool, and the daemon still scans in-process as root. With
-    a pool and hardening on, the daemon never scans in-process: while no
-    worker is alive a request waits for a replacement until its deadline
-    and then reports no verdict. Known
+    produce a TLSH digest, for one. With hardening on, the daemon never
+    scans in-process: while no worker is alive a request waits for a
+    replacement until its deadline and then reports no verdict. Known
     limits: the supervisor (below) stays root, but it only forks workers
     on request from the daemon and parses no files; a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
