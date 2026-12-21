@@ -2820,6 +2820,9 @@ record:
 #define SCANPROC_DATA_HEADROOM_BYTES \
   ((rlim_t)YARA_SNAPSHOT_BUDGET_BYTES + (rlim_t)512 * 1024 * 1024)
 #define SCANPROC_READY_TIMEOUT_MS 10000
+/* Longest single wait in supervisor I/O and replacement start-up, i.e. how
+ * long shutdown can take to notice scanproc_sup_abort. */
+#define SCANPROC_SUP_SLICE_MS 100
 
 /* Supervisor protocol (daemon <-> supervisor, SOCK_SEQPACKET). The only
  * request is SPAWN; the reply carries the new worker's socket and its
@@ -3155,19 +3158,34 @@ static rlim_t scanproc_vmdata_bytes(void) {
   return kb * 1024;
 }
 
+static int64_t scanproc_mono_ms(void);
+static bool scanproc_sup_aborted(void);
+
 /* Wait for a hardened worker's READY. 0 = ready, -1 = it died or sent
- * something else, so the caller must not run unhardened workers. */
+ * something else, so the caller must not run unhardened workers. Waits in
+ * short slices and gives up once scanproc_sup_abort is set, so shutdown
+ * is not held up by a replacement that stalls before READY. */
 static int scanproc_wait_ready(int fd) {
   struct scanproc_resp m;
   struct pollfd pf = {.fd = fd, .events = POLLIN};
+  int64_t end = scanproc_mono_ms() + SCANPROC_READY_TIMEOUT_MS;
   int pr;
   ssize_t n;
 
-  do {
-    pr = poll(&pf, 1, SCANPROC_READY_TIMEOUT_MS);
-  } while (pr < 0 && errno == EINTR);
-  if (pr <= 0)
-    return -1;
+  for (;;) {
+    int64_t left = end - scanproc_mono_ms();
+
+    if (left <= 0 || scanproc_sup_aborted())
+      return -1;
+    pr = poll(&pf, 1,
+              left > SCANPROC_SUP_SLICE_MS ? SCANPROC_SUP_SLICE_MS : (int)left);
+    if (pr < 0 && errno == EINTR)
+      continue;
+    if (pr < 0)
+      return -1;
+    if (pr > 0)
+      break;
+  }
   do {
     n = recv(fd, &m, sizeof(m), 0);
   } while (n < 0 && errno == EINTR);
@@ -3178,7 +3196,6 @@ static int scanproc_wait_ready(int fd) {
 }
 
 #define SCANPROC_SUP_IO_TIMEOUT_MS 10000
-#define SCANPROC_SUP_SLICE_MS 100
 
 static int64_t scanproc_mono_ms(void) {
   struct timespec ts;
@@ -3561,6 +3578,8 @@ static int scanproc_init(int want) {
   pid_t sup;
   int i;
 
+  /* A previous scanproc_shutdown() left the abort flag set. */
+  __atomic_store_n(&scanproc_sup_abort, false, __ATOMIC_RELEASE);
   if (want <= 0) {
     /* Hardening applies to the worker pool: with no pool every scan would
      * run in-process as root, the exposure #102 exists to remove. Refuse,
@@ -3939,6 +3958,7 @@ static void scanproc_retire(struct scanproc *sp, const char *why,
 #define SCANPROC_RT_OK 0
 #define SCANPROC_RT_BROKEN (-1)   /* connection broken or exchange unclear */
 #define SCANPROC_RT_DEADLINE (-2) /* no reply before the deadline */
+#define SCANPROC_RT_ABORTED (-4)  /* shutdown began (abortable callers only) */
 #define SCANPROC_RT_NOT_SENT (-3) /* local pre-send failure: the worker never
                                    * saw the request and is still healthy */
 
@@ -3951,12 +3971,15 @@ static void scanproc_retire(struct scanproc *sp, const char *why,
  * caps - this is what bounds them.) `*held` is the snapshot budget
  * currently charged for this scan; a RELEASE message from the worker
  * returns it and zeroes it. `*denied` (optional) is set when the daemon
- * refused a snapshot grant the worker asked for. */
+ * refused a snapshot grant the worker asked for. With `abortable` (the
+ * respawn thread's probe, not live scans, which drain normally) it also
+ * returns SCANPROC_RT_ABORTED within one slice of scanproc_sup_abort being
+ * set; the worker is then in an unknown state and must be discarded. */
 static int scanproc_roundtrip(struct scanproc *sp, int fd,
                               const struct scanproc_req *req,
                               struct scanproc_resp *resp, size_t *held,
                               const struct timespec *deadline,
-                              bool *denied) {
+                              bool *denied, bool abortable) {
   union {
     char buf[CMSG_SPACE(sizeof(int))];
     struct cmsghdr align;
@@ -4007,10 +4030,14 @@ static int scanproc_roundtrip(struct scanproc *sp, int fd,
     rem_ns = scanproc_remaining_ns(deadline, &now);
     if (rem_ns <= 0)
       return SCANPROC_RT_DEADLINE;
+    if (abortable && scanproc_sup_aborted())
+      return SCANPROC_RT_ABORTED;
     /* Round UP so a positive remainder never becomes a zero wait. */
     ms = (long)((rem_ns + 999999LL) / 1000000LL);
     if (ms <= 0)
       ms = 1;
+    if (abortable && ms > SCANPROC_SUP_SLICE_MS)
+      ms = SCANPROC_SUP_SLICE_MS;
     rc = poll(&pfd, 1, ms > INT_MAX ? INT_MAX : (int)ms);
     if (rc < 0 && errno == EINTR)
       continue;
@@ -4227,7 +4254,7 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
   snprintf(req.sha256_hex, sizeof(req.sha256_hex), "%s",
            sha256_hex ? sha256_hex : "");
 
-  rc = scanproc_roundtrip(sp, fd, &req, &resp, &held, &dl, NULL);
+  rc = scanproc_roundtrip(sp, fd, &req, &resp, &held, &dl, NULL, false);
 
   if (rc == SCANPROC_RT_OK && scanproc_resp_valid(&resp)) {
     if (held)
@@ -4313,7 +4340,7 @@ static int scanproc_probe(struct scanproc *sp, const char *label,
   req.deadline_sec = (int64_t)dl.tv_sec;
   req.deadline_nsec = (int64_t)dl.tv_nsec;
   snprintf(req.path, sizeof(req.path), "selftest");
-  rc = scanproc_roundtrip(sp, fd, &req, &resp, &held, &dl, &denied);
+  rc = scanproc_roundtrip(sp, fd, &req, &resp, &held, &dl, &denied, true);
   close(fd);
   if (rc == SCANPROC_RT_OK && scanproc_resp_valid(&resp) && !resp.incomplete) {
     /* Any valid, complete verdict passes: a custom rule in the rules
@@ -4332,11 +4359,12 @@ static int scanproc_probe(struct scanproc *sp, const char *label,
     return SCANPROC_PROBE_NOBUDGET;
   }
   /* What fails is a dead worker, a broken reply or an incomplete scan. */
-  fprintf(stderr,
-          "avd: hardened scan worker %s failed its self-test scan (rc=%d) - "
-          "the seccomp filter probably blocks a syscall the probe "
-          "reached\n",
-          label, rc);
+  if (rc != SCANPROC_RT_ABORTED)
+    fprintf(stderr,
+            "avd: hardened scan worker %s failed its self-test scan (rc=%d) - "
+            "the seccomp filter probably blocks a syscall the probe "
+            "reached\n",
+            label, rc);
   if (held) {
     /* The worker may still hold what it was granted. A request that never
      * left the daemon granted nothing in practice. */
