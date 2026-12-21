@@ -641,6 +641,321 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
 
 fi
 
+# ---------------------------------------------------------------- layer 4
+# The daemon's own capabilities (daemon_caps.h): with hardening on, every
+# avd thread reduces itself to DC_KEEP. Checked on real threads against the
+# real kernel: what avd still does after start-up works, what it must no
+# longer be able to do fails, and the reduction is per thread, idempotent
+# and cannot be undone.
+cat > "$BUILD_DIR/caps.c" <<'EOF'
+#define _GNU_SOURCE
+#define main avd_real_main
+#include "avd.c"
+#undef main
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/fanotify.h>
+#include <sys/sysmacros.h>
+
+static int bad;
+static void check(const char *what, int ok) {
+  printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+  if (!ok)
+    bad = 1;
+}
+
+/* A /proc/thread-self/status field as a hex mask, or -1. */
+static long long task_hex(const char *key) {
+  char line[256];
+  size_t kl = strlen(key);
+  long long v = -1;
+  FILE *f = fopen("/proc/thread-self/status", "r");
+
+  if (!f)
+    return -1;
+  while (fgets(line, sizeof(line), f))
+    if (!strncmp(line, key, kl) && line[kl] == ':')
+      v = strtoll(line + kl + 1, NULL, 16);
+  fclose(f);
+  return v;
+}
+
+static char dir[] = "/tmp/avd_caps.XXXXXX";
+static char userdir[128], sticky[128];
+static pid_t child;
+static int child_pidfd = -1;
+static const uid_t NOBODY = 65534;
+
+static void setup(void) {
+  char p[PATH_MAX];
+  int fd;
+
+  if (!mkdtemp(dir) || chmod(dir, 0755) != 0)
+    exit(2);
+  /* A directory and a mode-0000 file that belong to someone else. */
+  snprintf(userdir, sizeof(userdir), "%s/user", dir);
+  if (mkdir(userdir, 0700) != 0)
+    exit(2);
+  snprintf(p, sizeof(p), "%s/secret", userdir);
+  fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0 || write(fd, "x", 1) != 1)
+    exit(2);
+  close(fd);
+  if (chmod(p, 0) != 0 || chown(p, NOBODY, NOBODY) != 0 ||
+      chown(userdir, NOBODY, NOBODY) != 0)
+    exit(2);
+  /* A sticky world-writable directory with another user's file in it. */
+  snprintf(sticky, sizeof(sticky), "%s/sticky", dir);
+  if (mkdir(sticky, 0) != 0 || chmod(sticky, 01777) != 0)
+    exit(2);
+  snprintf(p, sizeof(p), "%s/theirs", sticky);
+  fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0)
+    exit(2);
+  close(fd);
+  if (chown(p, NOBODY, NOBODY) != 0)
+    exit(2);
+  /* A process of another uid: signalled and /proc/<pid>/exe opened. */
+  child = fork();
+  if (child == 0) {
+    if (setresgid(NOBODY, NOBODY, NOBODY) != 0 ||
+        setresuid(NOBODY, NOBODY, NOBODY) != 0)
+      _exit(1);
+    for (;;)
+      pause();
+  }
+  child_pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+  usleep(100000);
+}
+
+static void teardown(void) {
+  char cmd[PATH_MAX + 16];
+
+  if (child > 0) {
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+  }
+  snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+  if (system(cmd) != 0)
+    fprintf(stderr, "could not remove %s\n", dir);
+}
+
+static int lo_mtu_rewrite(void) {
+  struct ifreq ifr;
+  int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), rc;
+
+  if (s < 0)
+    return -1;
+  memset(&ifr, 0, sizeof(ifr));
+  snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+  /* Read, then write the same value back: needs CAP_NET_ADMIN, changes
+   * nothing. */
+  rc = ioctl(s, SIOCGIFMTU, &ifr);
+  if (rc == 0)
+    rc = ioctl(s, SIOCSIFMTU, &ifr);
+  close(s);
+  return rc;
+}
+
+static void *reduced_child(void *arg) {
+  /* Created by an already-reduced thread: inherits DC_KEEP, and
+   * reducing again (no CAP_SETPCAP left) must still succeed. */
+  (void)arg;
+  avd_thread_reduce_caps("test grandchild");
+  return (void *)(intptr_t)(dc_is_reduced(DC_KEEP) ? 1 : 0);
+}
+
+static void *reduced_thread(void *arg) {
+  char p[PATH_MAX], q[PATH_MAX];
+  struct stat st;
+  struct dc_sets raise;
+  pthread_t t;
+  void *ok = NULL;
+  int fd;
+
+  (void)arg;
+  avd_thread_reduce_caps("test"); /* exactly what every avd thread does */
+
+  check("thread: CapEff, CapPrm and CapBnd are DC_KEEP",
+        task_hex("CapEff") == (long long)DC_KEEP &&
+            task_hex("CapPrm") == (long long)DC_KEEP &&
+            task_hex("CapBnd") == (long long)DC_KEEP);
+  check("thread: no inheritable or ambient capabilities",
+        task_hex("CapInh") == 0 && task_hex("CapAmb") == 0);
+  check("thread: NoNewPrivs is set",
+        prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
+
+  /* --- what avd still does after start-up ---------------------------- */
+  snprintf(p, sizeof(p), "%s/secret", userdir);
+  fd = open(p, O_RDONLY);
+  check("kept CAP_DAC_READ_SEARCH: read another user's mode-0000 file",
+        fd >= 0);
+  if (fd >= 0) {
+    /* quarantine_file(): hard-link the open file into avd's directory */
+    snprintf(q, sizeof(q), "%s/quarantined", dir);
+    check("kept: linkat(AT_EMPTY_PATH) of that file (quarantine)",
+          linkat(fd, "", AT_FDCWD, q, AT_EMPTY_PATH) == 0);
+    check("kept CAP_FOWNER: fchmod a file avd does not own",
+          fchmod(fd, 0600) == 0);
+    /* RESTORE puts set-gid for a foreign group and set-uid back, then
+     * fchown()s: both bits must survive (CAP_FSETID). */
+    check("kept CAP_FSETID: set-gid for a foreign group is kept",
+          fchmod(fd, 06755) == 0 && fstat(fd, &st) == 0 &&
+              (st.st_mode & 06000) == 06000);
+    check("kept CAP_CHOWN: fchown to another owner",
+          fchown(fd, NOBODY + 1, NOBODY + 1) == 0);
+    check("...and the set-uid/set-gid bits survive the fchown",
+          fstat(fd, &st) == 0 && (st.st_mode & 06000) == 06000);
+    close(fd);
+  }
+  snprintf(q, sizeof(q), "%s/restored", userdir);
+  check("kept CAP_DAC_OVERRIDE: rename into another user's 0700 directory",
+        rename(p, q) == 0);
+  check("kept CAP_DAC_OVERRIDE: unlink from it", unlink(q) == 0);
+  snprintf(p, sizeof(p), "%s/theirs", sticky);
+  check("kept CAP_FOWNER: unlink another user's file from a sticky dir",
+        unlink(p) == 0);
+  check("kept CAP_KILL: signal another uid's process through its pidfd",
+        child_pidfd >= 0 &&
+            syscall(SYS_pidfd_send_signal, child_pidfd, 0, NULL, 0U) == 0);
+  snprintf(p, sizeof(p), "/proc/%d/exe", (int)child);
+  fd = open(p, O_RDONLY);
+  check("kept CAP_SYS_PTRACE: open another uid's /proc/<pid>/exe", fd >= 0);
+  if (fd >= 0)
+    close(fd);
+  check("kept CAP_NET_ADMIN: an admin-only netdev ioctl",
+        lo_mtu_rewrite() == 0);
+
+  /* --- what it must no longer be able to do --------------------------- */
+  fd = fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, O_RDONLY);
+  check("dropped CAP_SYS_ADMIN: fanotify_init() is refused",
+        fd < 0 && errno == EPERM);
+  if (fd >= 0)
+    close(fd);
+  /* Raw syscalls: glibc's setresuid() would apply to every thread. */
+  check("dropped CAP_SETUID: cannot change uid",
+        syscall(SYS_setresuid, -1, NOBODY, -1) != 0 && errno == EPERM);
+  check("dropped CAP_SETGID: cannot change gid",
+        syscall(SYS_setresgid, -1, NOBODY, -1) != 0 && errno == EPERM);
+  check("dropped CAP_SYS_MODULE: cannot load a module",
+        syscall(SYS_finit_module, -1, "", 0) != 0 && errno == EPERM);
+  snprintf(p, sizeof(p), "%s/node", dir);
+  check("dropped CAP_MKNOD: cannot create a device node",
+        mknod(p, S_IFCHR | 0600, makedev(1, 3)) != 0 && errno == EPERM);
+  check("dropped CAP_SETPCAP: the bounding set cannot shrink further",
+        prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0) != 0);
+  if (dc_get(&raise) == 0) {
+    raise.eff |= DC_BIT(CAP_SYS_ADMIN);
+    raise.perm |= DC_BIT(CAP_SYS_ADMIN);
+    check("cannot capset CAP_SYS_ADMIN back", dc_set(&raise) != 0);
+  } else {
+    check("capget works", 0);
+  }
+
+  check("a thread started from a reduced thread reduces again (idempotent)",
+        pthread_create(&t, NULL, reduced_child, NULL) == 0 &&
+            pthread_join(t, &ok) == 0 && ok == (void *)1);
+  check("dc_preflight() passes once nothing is left to drop",
+        dc_preflight(DC_KEEP) == 0);
+  return NULL;
+}
+
+/* Full bounding set but no effective CAP_SETPCAP: the configuration
+ * main() must refuse before it starts any thread. */
+static void *no_setpcap_thread(void *arg) {
+  struct dc_sets s;
+
+  (void)arg;
+  if (dc_get(&s) != 0)
+    return NULL;
+  s.eff &= ~DC_BIT(CAP_SETPCAP);
+  if (dc_set(&s) != 0)
+    return NULL;
+  return (void *)(intptr_t)(dc_preflight(DC_KEEP) != 0 && errno == EPERM);
+}
+
+int main(void) {
+  pthread_t t;
+  void *ok = NULL;
+
+  setup();
+  avd_caps_reduce = true;
+  check("dc_preflight() passes for full root",
+        dc_preflight(DC_KEEP) == 0);
+  check("dc_preflight() refuses a full bounding set without CAP_SETPCAP",
+        pthread_create(&t, NULL, no_setpcap_thread, NULL) == 0 &&
+            pthread_join(t, &ok) == 0 && ok == (void *)1);
+  if (pthread_create(&t, NULL, reduced_thread, NULL) != 0 ||
+      pthread_join(t, NULL) != 0)
+    check("reduced thread ran", 0);
+  /* Per thread: the thread that reduced itself took nothing from this
+   * one - which is why avd reduces in every thread. */
+  check("per thread: the creating thread still has CAP_SYS_ADMIN",
+        task_hex("CapEff") >= 0 &&
+            (task_hex("CapEff") & DC_BIT(CAP_SYS_ADMIN)));
+  teardown();
+  return bad;
+}
+EOF
+
+echo "== the daemon's own capabilities (hardened mode) =="
+CAPS_BUILT=1
+# shellcheck disable=SC2046 # pkg-config output is meant to word-split
+if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 yara) \
+        "$BUILD_DIR/caps.c" "$AVD_DIR/sha256.c" "$AVD_DIR/tlsh_core.c" \
+        "$AVD_DIR/tlsh_shim.c" -o "$BUILD_DIR/caps" \
+        $("$PKG_CONFIG" --libs libnl-genl-3.0 yara) -lfuzzy -lpthread -lm \
+        2>"$BUILD_DIR/cc3.log"; then
+    grep -E "error" "$BUILD_DIR/cc3.log" | head -5
+    fail "could not build the daemon capability harness"
+    CAPS_BUILT=0
+fi
+if [ "$CAPS_BUILT" -eq 1 ]; then
+    "$BUILD_DIR/caps" >"$BUILD_DIR/caps.out" 2>"$BUILD_DIR/caps.err"
+    CAPS_RC=$?
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/caps.out"
+    if [ "$CAPS_RC" -ne 0 ] && ! grep -q '^FAIL' "$BUILD_DIR/caps.out"; then
+        fail "daemon capability harness exited with status $CAPS_RC"
+        tail -8 "$BUILD_DIR/caps.err"
+    fi
+    [ -s "$BUILD_DIR/caps.out" ] || fail "daemon capability harness printed no results"
+fi
+
+# Every thread avd starts must reduce itself first: a thread function that
+# skipped it would keep its creator's capabilities - full root, for the
+# ones started before the main thread reduces. Checked over every
+# pthread_create() target in avd.c, so a new kind of thread cannot be
+# added without it.
+mapfile -t THREAD_FNS < <(grep -oE 'pthread_create\([^,]+, *[^,]+, *[a-z_]+' "$AVD_DIR/avd.c" \
+    | sed -E 's/.*, *//' | sort -u)
+if [ "${#THREAD_FNS[@]}" -lt 5 ]; then
+    fail "found only ${#THREAD_FNS[@]} pthread_create() targets in avd.c - expected at least 5"
+fi
+for fn in "${THREAD_FNS[@]}"; do
+    # the function's first 25 lines: its declarations, then the call
+    if awk -v fn="$fn" 'index($0, "static void *" fn "(") == 1 {n = 25} n-- > 0' "$AVD_DIR/avd.c" \
+        | grep -q 'avd_thread_reduce_caps('; then
+        pass "thread function $fn() reduces its capabilities first"
+    else
+        fail "thread function $fn() does not call avd_thread_reduce_caps() at its start"
+    fi
+done
+# ...and the main thread does, after fanexec_init() (its last privileged
+# step: fanotify_init() and the marks need CAP_SYS_ADMIN).
+MAIN_ORDER="$(awk '/^int main\(/{m=1} m' "$AVD_DIR/avd.c" \
+    | grep -nE 'if \(fanexec_init\(\) != 0\)|dc_apply\(DC_KEEP\)' | cut -d: -f1 | tr '\n' ' ')"
+read -r FAN_LINE DROP_LINE _ <<<"$MAIN_ORDER"
+if [ -n "${FAN_LINE:-}" ] && [ -n "${DROP_LINE:-}" ] && [ "$FAN_LINE" -lt "$DROP_LINE" ]; then
+    pass "main() reduces its own capabilities after fanexec_init()"
+else
+    fail "main() does not call dc_apply(DC_KEEP) after fanexec_init()"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "scanproc hardening: all checks passed"
