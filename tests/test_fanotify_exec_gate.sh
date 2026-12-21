@@ -380,11 +380,15 @@ if [ -z "$SCAN_BODY" ]; then
     # "must not contain" checks pass on nothing.
     fail "scan_core() not found in avd.c - the checks below would be vacuous"
 fi
+# An exact count, not a lower bound: removing any one site must fail
+# here. A change that adds or removes a fail-open path on purpose
+# updates SCAN_CORE_INCOMPLETE_SITES in the same commit.
+SCAN_CORE_INCOMPLETE_SITES=13
 n_incomplete="$(grep -c 'incomplete = true' <<<"$SCAN_BODY" || true)"
-if [ "$n_incomplete" -ge 6 ]; then
+if [ "$n_incomplete" -eq "$SCAN_CORE_INCOMPLETE_SITES" ]; then
     pass "scan_core() flags its fail-open paths as incomplete ($n_incomplete sites)"
 else
-    fail "scan_core() flags only $n_incomplete fail-open path(s) - expected >= 6"
+    fail "scan_core() has $n_incomplete 'incomplete = true' site(s), expected $SCAN_CORE_INCOMPLETE_SITES - a fail-open path lost its flag, or one was added/removed without updating SCAN_CORE_INCOMPLETE_SITES"
 fi
 # The size gates are policy, not failure: YARA still scans an
 # over-cap file, and treating it as inconclusive would make
@@ -453,16 +457,29 @@ fi
 # shortens it to fit the request's deadline but never lengthens it. So
 # accept either the tunable itself or that helper - and then hold the
 # helper to the same rule: it must cap at the tunable and must not
-# reach for the compiled-in default.
+# reach for the compiled-in default. "Cap" means the whole clamp, not
+# just its condition: the guarded line must assign the tunable, nothing
+# after it may touch secs again, and the function must return secs.
 YARA_TAIL="$(grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" || true)"
 TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
+# Everything from the clamp's condition to the end of the function.
+TIMEOUT_CLAMP="$(awk '/if \(secs > avd_scan_timeout_secs\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
+timeout_clamp_ok() {
+    # Condition, then the guarded assignment on the next line.
+    grep -A1 -E 'if \(secs > avd_scan_timeout_secs\)' <<<"$TIMEOUT_CLAMP" \
+        | tail -n1 | grep -qE '^[[:space:]]*secs = avd_scan_timeout_secs;' || return 1
+    # No later write to secs (the assignment itself is the only one).
+    [ "$(grep -cE '\<secs[[:space:]]*([-+*/]?=[^=]|\+\+|--)' <<<"$TIMEOUT_CLAMP")" -eq 1 ] || return 1
+    # The capped value is what is returned.
+    grep -qE 'return (\(int\))?secs;' <<<"$TIMEOUT_CLAMP"
+}
 if grep -q 'SCAN_TIMEOUT_SECS)' <<<"$YARA_TAIL"; then
     fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
 elif grep -q 'avd_scan_timeout_secs' <<<"$YARA_TAIL"; then
     pass "scan_core() scans under the tunable budget, not the compiled-in default"
 elif grep -q 'scan_yara_timeout_secs()' <<<"$YARA_TAIL" \
     && grep -q 'return avd_scan_timeout_secs;' <<<"$TIMEOUT_FN_BODY" \
-    && grep -qE 'if \(secs > avd_scan_timeout_secs\)' <<<"$TIMEOUT_FN_BODY" \
+    && timeout_clamp_ok \
     && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
     pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), capped at it)"
 else
