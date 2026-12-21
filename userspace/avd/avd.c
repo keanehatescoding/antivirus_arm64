@@ -1422,8 +1422,22 @@ static int read_quarantine_meta(const char *meta_path,
   while (fgets(line, sizeof(line), f)) {
     size_t len = strlen(line);
 
-    if (len > 0 && line[len - 1] == '\n')
+    if (len > 0 && line[len - 1] == '\n') {
       line[--len] = '\0';
+    } else {
+      /* No newline: either the line is longer than the buffer (fgets()
+       * split it, and the tail - whose start a filename's author
+       * controls - would be parsed below as a fresh "KEY=value" line:
+       * field injection) or it is the final line of a write that was
+       * cut short (crash/ENOSPC), where ORIGINAL_PATH may be a
+       * truncated prefix that would aim a privileged restore at a
+       * shortened destination. write_quarantine_meta() ends every line
+       * with a newline and sizes the buffer for the escaped maximum, so
+       * neither case is something it produces. Fail closed on the whole
+       * sidecar rather than trust a fragment. */
+      fclose(f);
+      return -1;
+    }
 
     /* "%.*s" with an explicit precision, not a bare "%s" - `line` is a
      * 3*PATH_MAX stack buffer whose actual content length gcc can't
