@@ -343,6 +343,9 @@ static int plain_main(char **argv) {
                r.verdict == AV_VERDICT_CLEAN && !r.incomplete && !r.unavailable);
   kill(scanproc_sup_pid, SIGKILL);
   bad += check("plain: pool drains when the supervisor dies", wait_alive(0, 10));
+  usleep(2500000); /* two respawn-thread passes */
+  bad += check("plain: supervisor loss is not fatal (in-process fallback)",
+               scanproc_sup_lost == 0);
   scan(argv[9], &r);
   bad += check("plain: with no worker the daemon still scans in-process",
                r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
@@ -471,6 +474,17 @@ int main(int argc, char **argv) {
     avd_scan_timeout_secs = 2;
     kill(scanproc_sup_pid, SIGKILL);
     bad += check("pool drains when the supervisor dies", wait_alive(0, 10));
+    /* With nothing able to build a worker again, a hardened daemon must
+     * not sit there answering "no verdict" forever: it flags the loss, and
+     * main() turns that into exit 1 so systemd restarts it. */
+    {
+      int waited = 0;
+
+      while (!scanproc_sup_lost && waited++ < 50)
+        usleep(100000);
+      bad += check("hardened: supervisor loss is flagged for a restart",
+                   scanproc_sup_lost == 1);
+    }
     t0 = now_s();
     scan(argv[9], &r);
     bad += check("hardened with an empty pool: no verdict, not an in-process scan",

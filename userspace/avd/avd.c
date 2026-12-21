@@ -2919,6 +2919,17 @@ static pthread_cond_t scanproc_respawn_cv; /* CLOCK_MONOTONIC */
 /* Set (atomically, no lock) when the pool is being torn down: supervisor
  * I/O the respawn thread is blocked in gives up at its next 100 ms slice. */
 static bool scanproc_sup_abort;
+/* The supervisor's end of scanproc_sup_fd has closed: no worker can ever be
+ * started again, so the respawn thread stops trying. Guarded by
+ * scanproc_lock; set once, by scanproc_check_sup_locked(). */
+static bool scanproc_sup_gone;
+/* A hardened pool lost its supervisor. The daemon would otherwise stay up
+ * answering "no verdict" to everything with nothing to restart it, so with
+ * scanproc_exit_on_sup_lost (set by main() only) it stops and exits 1, and
+ * Restart=on-failure brings it back with a new supervisor. The test harness,
+ * which includes this file, leaves the stop off and reads the flag. */
+static volatile sig_atomic_t scanproc_sup_lost;
+static bool scanproc_exit_on_sup_lost;
 static uint32_t scanproc_sup_seq; /* last SPAWN request number; one thread */
 
 /* A caller waiting for a worker. Waiters form a FIFO and a returning
@@ -3580,6 +3591,8 @@ static int scanproc_init(int want) {
 
   /* A previous scanproc_shutdown() left the abort flag set. */
   __atomic_store_n(&scanproc_sup_abort, false, __ATOMIC_RELEASE);
+  scanproc_sup_gone = false;
+  scanproc_sup_lost = 0;
   if (want <= 0) {
     /* Hardening applies to the worker pool: with no pool every scan would
      * run in-process as root, the exposure #102 exists to remove. Refuse,
@@ -4500,6 +4513,37 @@ static int scanproc_probe_waiting(struct scanproc *sp, const char *label,
   return -1;
 }
 
+/* Notice a supervisor that has gone away. Called by the respawn thread, the
+ * only user of scanproc_sup_fd while the pool runs, with scanproc_lock held.
+ * The supervisor never closes its end on purpose while the daemon runs, so
+ * a hang-up means it died (and its workers with it). */
+static void scanproc_check_sup_locked(void) {
+  struct pollfd pf = {.fd = scanproc_sup_fd, .events = 0};
+
+  if (scanproc_sup_gone || scanproc_sup_fd < 0)
+    return;
+  if (poll(&pf, 1, 0) <= 0 || !(pf.revents & (POLLHUP | POLLERR | POLLNVAL)))
+    return;
+  scanproc_sup_gone = true;
+  if (!avd_scan_procs_harden) {
+    fprintf(stderr, "avd: scan supervisor is gone - workers cannot be "
+                    "replaced; scans run in the daemon once none is left\n");
+    return;
+  }
+  fprintf(stderr,
+          "avd: scan supervisor is gone - no hardened worker can be started "
+          "again; %s\n",
+          scanproc_exit_on_sup_lost
+              ? "stopping so the service manager restarts avd"
+              : "scans report no verdict");
+  scanproc_sup_lost = 1;
+  /* Process-directed, as in fanexec_abort(): only the main thread has
+   * SIGTERM unblocked, and its handler runs the ordinary shutdown. The exit
+   * status, not the signal, is what Restart=on-failure acts on. */
+  if (scanproc_exit_on_sup_lost)
+    kill(getpid(), SIGTERM);
+}
+
 static void *scanproc_respawn_main(void *arg) {
   /* An all-zero timespec means "no deadline" to scanproc_remaining_ns(),
    * so start in the past, not at zero. */
@@ -4522,8 +4566,9 @@ static void *scanproc_respawn_main(void *arg) {
      * must not hide another worker that died. */
     if (scanproc_sweep_idle_locked())
       continue;
+    scanproc_check_sup_locked();
 
-    for (int i = 0; i < scanproc_n; i++) {
+    for (int i = 0; i < scanproc_n && !scanproc_sup_gone; i++) {
       if (!scanprocs[i].alive && scanprocs[i].respawn_wanted &&
           !scanprocs[i].spawning) {
         slot = &scanprocs[i];
@@ -7183,6 +7228,7 @@ int main(int argc, char **argv) {
     return 1;
   if (scanproc_selftest() != 0)
     return 1;
+  scanproc_exit_on_sup_lost = true;
   if (scanproc_respawn_start() != 0 && avd_scan_procs_harden)
     return 1;
 
@@ -7491,8 +7537,10 @@ int main(int argc, char **argv) {
     scanproc_shutdown();
     free(workers);
     /* fanexec_aborted counts as a failed run for the same reason
-     * startup_failed does: the gate was asked for and did not run. */
-    exit_code = (startup_failed || fanexec_aborted) ? 1 : 0;
+     * startup_failed does: the gate was asked for and did not run. So does
+     * a hardened pool that lost its supervisor: exit 1 is what makes
+     * Restart=on-failure start avd, and with it a supervisor, again. */
+    exit_code = (startup_failed || fanexec_aborted || scanproc_sup_lost) ? 1 : 0;
   }
 
   nl_socket_free(sock);

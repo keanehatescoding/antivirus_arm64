@@ -306,9 +306,13 @@ it gets there.
     scan as the originals before it takes requests. Replacements start
     from the rules and corpora loaded at daemon start, as the original
     workers did; avd does not reload them at runtime. If the supervisor
-    dies, its workers die with it and no replacement is possible: hardened
-    mode then reports no verdict for every scan, and unhardened mode scans
-    in the daemon. A hardened replacement that cannot be probed because
+    dies, its workers die with it and no replacement is possible, because
+    a new supervisor cannot be forked safely from the running (threaded)
+    daemon. Unhardened mode then scans in the daemon. Hardened mode reports
+    no verdict for every scan and, within about a second, stops avd with
+    exit status 1, so `Restart=on-failure` in the shipped unit starts it
+    again with a new supervisor; until then the kernel's own
+    fail-open/fail-closed policy applies. A hardened replacement that cannot be probed because
     retired workers still hold the snapshot budget is kept and probed
     again for up to 30 s, not killed as faulty. Needs Linux 5.3+
     (`pidfd_open`).
