@@ -259,7 +259,12 @@ it gets there.
     gap other inputs could expose on live scans - the probe is too short to
     produce a TLSH digest, for one. With hardening on, the daemon never
     scans in-process: while no worker is alive a request waits for a
-    replacement until its deadline and then reports no verdict. Known
+    replacement until its deadline and then reports no verdict. The
+    exception is a fanotify exec gate with `AVD_FANOTIFY_FAIL_CLOSED=1`:
+    its responders do not wait for a replacement (they still wait for a
+    busy worker) but report no verdict at once, so the exec is denied and
+    the gate keeps reading events - an event the kernel queue cannot hold
+    would otherwise go through undecided. Known
     limits: the supervisor (below) stays root, but it only forks workers
     on request from the daemon and parses no files; a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
@@ -324,7 +329,11 @@ it gets there.
     have exited while idle (checked about once a second). Replacements
     are rate limited - a burst of 8, then one every 5 s, and a retry
     delay of 1 s after a failure - so a file that kills every worker it
-    reaches costs a bounded number of forks, not a fork storm. In
+    reaches costs a bounded number of forks, not a fork storm. The
+    daemon never has more than one spawn request outstanding: if the
+    supervisor is slow to answer, the next attempt waits for that reply
+    instead of asking again, so a stalled supervisor cannot build up a
+    backlog of requests that it then forks all at once. In
     hardened mode a replacement must report ready and pass the same probe
     scan as the originals before it takes requests. Replacements start
     from the rules and corpora loaded at daemon start, as the original

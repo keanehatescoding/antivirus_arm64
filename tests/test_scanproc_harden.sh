@@ -203,6 +203,8 @@ cat > "$BUILD_DIR/workers.c" <<'EOF'
 #define _GNU_SOURCE
 #define main avd_real_main
 #include "avd.c"
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 #undef main
 
 static int field(pid_t pid, const char *key, char *out, size_t n) {
@@ -322,6 +324,7 @@ static int worker_hardened(pid_t pid) {
  * queues. */
 struct bg_scan {
   const char *path;
+  bool gate; /* scan as a fail-closed exec gate responder would */
   struct scan_result r;
   double t0, t1;
 };
@@ -329,6 +332,7 @@ struct bg_scan {
 static void *bg_scan_main(void *arg) {
   struct bg_scan *b = arg;
 
+  scanproc_tls_no_respawn_wait = b->gate;
   scan(b->path, &b->r);
   b->t1 = now_s();
   return NULL;
@@ -543,12 +547,51 @@ int main(int argc, char **argv) {
     pthread_t th;
     struct bg_scan bg = {.path = argv[9]};
 
-    avd_scan_timeout_secs = 2;
+    double t_stop;
+    int q1 = -1, q2 = -1;
+    pthread_t th_gate, th_plain;
+    struct bg_scan bg_gate = {.path = argv[9], .gate = true};
+    struct bg_scan bg_plain = {.path = argv[9]};
+
+    /* A fail-closed exec gate responder must never park waiting for a
+     * replacement: it would stop reading permission events. Hold every
+     * worker (as busy scans would), queue a gate scan and an ordinary
+     * one, then retire the workers: the pool is empty with the
+     * supervisor still there (stopped), so the ordinary scan waits on
+     * to its deadline while the gate scan is released at once. */
+    avd_scan_timeout_secs = 3;
     kill(scanproc_sup_pid, SIGSTOP);
+    t_stop = now_s();
+    pthread_mutex_lock(&scanproc_lock);
     for (int i = 0; i < scanproc_n; i++)
-      kill(scanprocs[i].pid, SIGKILL);
+      if (scanprocs[i].alive)
+        scanprocs[i].busy = true;
+    pthread_mutex_unlock(&scanproc_lock);
+    bg_gate.t0 = bg_plain.t0 = now_s();
+    if (pthread_create(&th_gate, NULL, bg_scan_main, &bg_gate) != 0 ||
+        pthread_create(&th_plain, NULL, bg_scan_main, &bg_plain) != 0)
+      return 1;
+    usleep(300000); /* let both queue */
+    t0 = now_s();
+    for (int i = 0; i < scanproc_n; i++)
+      if (scanprocs[i].alive)
+        scanproc_retire(&scanprocs[i], "test", 0);
+    pthread_join(th_gate, NULL);
+    pthread_join(th_plain, NULL);
     bad += check("pool drains while the supervisor is stopped",
                  wait_alive(0, 10));
+    bad += check("gate responder queued when the pool empties: no verdict",
+                 bg_gate.r.unavailable &&
+                     bg_gate.r.verdict != AV_VERDICT_MALICIOUS);
+    bad += check("...released at once, not left waiting for a replacement",
+                 bg_gate.t1 - t0 < 1.0);
+    bad += check("ordinary scan queued with it still waits to its deadline",
+                 bg_plain.r.unavailable && bg_plain.t1 - bg_plain.t0 >= 2.5);
+    /* One SPAWN request is now waiting at the stopped supervisor. */
+    if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q1) != 0)
+      q1 = -1;
+
+    avd_scan_timeout_secs = 2;
     t0 = now_s();
     scan(argv[9], &r);
     waited = now_s() - t0;
@@ -560,6 +603,33 @@ int main(int argc, char **argv) {
     bad += check("...and it waits for a replacement until the deadline",
                  waited >= 1.5);
     bad += check("...and it gives up by the request deadline", waited < 6.0);
+
+    /* A gate responder arriving at the empty pool does not queue. */
+    scanproc_tls_no_respawn_wait = true;
+    t0 = now_s();
+    scan(argv[9], &r);
+    waited = now_s() - t0;
+    scanproc_tls_no_respawn_wait = false;
+    bad += check("gate responder on an empty pool: no verdict without waiting",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS &&
+                     waited < 0.5);
+
+    /* The respawn thread's spawn request times out after 10 s and is
+     * retried 1 s later. That retry must wait for the reply still owed
+     * rather than queue a second SPAWN, which the supervisor would fork
+     * on waking regardless of the rate limit. */
+    while (now_s() - t_stop < 13.0)
+      usleep(100000);
+    if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q2) != 0)
+      q2 = -1;
+    if (check("stalled supervisor: one SPAWN request outstanding, not more",
+              q1 > 0 && q2 == q1)) {
+      bad++;
+      fprintf(stderr, "  (supervisor socket send queue: %d, then %d)\n", q1,
+              q2);
+    }
+    /* The supervisor stays stopped: woken, it would answer that request
+     * and refill the pool before the loss case below. */
 
     /* With nothing able to build a worker again, a hardened daemon must
      * not sit there answering "no verdict" forever: it stops itself with

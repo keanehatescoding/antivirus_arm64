@@ -2991,6 +2991,13 @@ static bool scanproc_exit_on_sup_lost;
  * scanproc_sup_lost: see scanproc_sup_loss_release(). */
 static bool scanproc_sup_loss_hold;
 static uint32_t scanproc_sup_seq; /* last SPAWN request number; one thread */
+/* The seq of a SPAWN the supervisor has not answered yet, 0 if none.
+ * The supervisor forks one worker per request it reads, without the
+ * respawn thread's token bucket: sending another SPAWN every time a reply
+ * is late would queue requests that it forks all at once when it wakes.
+ * So while one is outstanding the next scanproc_spawn() waits for that
+ * reply instead of asking again. Same single thread as scanproc_sup_seq. */
+static uint32_t scanproc_sup_outstanding;
 
 /* A caller waiting for a worker. Waiters form a FIFO and a returning
  * worker is handed straight to the head of it. A plain condvar would
@@ -3005,7 +3012,17 @@ struct scanproc_waiter {
   struct scanproc *slot; /* set when a worker is handed over */
   bool queued;           /* still on the list */
   bool none;             /* no worker is left alive at all */
+  bool no_respawn;       /* give up if the pool empties: see below */
 };
+
+/* Set on a thread whose caller must not wait for a replacement worker:
+ * a fail-closed fanotify exec gate responder (fanexec_handle_event()).
+ * While it waits it reads no further permission events, and events the
+ * kernel queue cannot hold are let through undecided; answering "no
+ * verdict" (deny) at once keeps the gate draining while the pool
+ * recovers. Busy workers are still waited for: they come back within
+ * their dispatch deadline. */
+static __thread bool scanproc_tls_no_respawn_wait;
 static struct scanproc_waiter *scanproc_wait_head, *scanproc_wait_tail;
 
 static void scanproc_close_other_fds(int keep) {
@@ -3486,14 +3503,23 @@ static int scanproc_spawn(struct scanproc *out, bool hardened) {
 
   if (scanproc_sup_fd < 0)
     return -1;
-  seq = ++scanproc_sup_seq;
-  memset(&m, 0, sizeof(m));
-  m.magic = SCANPROC_SUP_MAGIC;
-  m.kind = SCANPROC_SUP_SPAWN;
-  m.seq = seq;
-  if (scanproc_sup_send(scanproc_sup_fd, &m, NULL, 0, true) != 0) {
-    fprintf(stderr, "avd: scan supervisor unreachable: %s\n", strerror(errno));
-    return -1;
+  if (scanproc_sup_outstanding) {
+    /* The last request is still unanswered: wait for its reply. */
+    seq = scanproc_sup_outstanding;
+  } else {
+    if (++scanproc_sup_seq == 0) /* 0 means "none outstanding" */
+      ++scanproc_sup_seq;
+    seq = scanproc_sup_seq;
+    memset(&m, 0, sizeof(m));
+    m.magic = SCANPROC_SUP_MAGIC;
+    m.kind = SCANPROC_SUP_SPAWN;
+    m.seq = seq;
+    if (scanproc_sup_send(scanproc_sup_fd, &m, NULL, 0, true) != 0) {
+      fprintf(stderr, "avd: scan supervisor unreachable: %s\n",
+              strerror(errno));
+      return -1;
+    }
+    scanproc_sup_outstanding = seq;
   }
   end = scanproc_mono_ms() + SCANPROC_READY_TIMEOUT_MS;
 
@@ -3564,6 +3590,9 @@ static int scanproc_spawn(struct scanproc *out, bool hardened) {
     }
     break;
   }
+  /* Whatever came back (our reply, garbage, or EOF from a dead
+   * supervisor), the request is no longer owed an answer. */
+  scanproc_sup_outstanding = 0;
   if (n != (ssize_t)sizeof(m) || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
       m.magic != SCANPROC_SUP_MAGIC || m.kind != SCANPROC_SUP_SPAWNED ||
       m.err != 0 || m.pid <= 0 || !got) {
@@ -3654,6 +3683,7 @@ static int scanproc_init(int want) {
   /* A previous scanproc_shutdown() left the abort flag set. */
   __atomic_store_n(&scanproc_sup_abort, false, __ATOMIC_RELEASE);
   scanproc_sup_gone = false;
+  scanproc_sup_outstanding = 0;
   __atomic_store_n(&scanproc_sup_lost, 0, __ATOMIC_SEQ_CST);
   if (want <= 0) {
     /* Hardening applies to the worker pool: with no pool every scan would
@@ -3833,6 +3863,28 @@ static void scanproc_fail_waiters_locked(void) {
   scanproc_wait_head = scanproc_wait_tail = NULL;
 }
 
+/* The pool just emptied but a replacement may still come: release only
+ * the waiters that must not wait for one (scanproc_tls_no_respawn_wait),
+ * keeping the others queued in order. */
+static void scanproc_fail_no_respawn_waiters_locked(void) {
+  struct scanproc_waiter **pp = &scanproc_wait_head;
+
+  scanproc_wait_tail = NULL;
+  while (*pp) {
+    struct scanproc_waiter *w = *pp;
+
+    if (w->no_respawn) {
+      *pp = w->next;
+      w->none = true;
+      w->queued = false;
+      pthread_cond_signal(&w->cv);
+    } else {
+      scanproc_wait_tail = w;
+      pp = &w->next;
+    }
+  }
+}
+
 /* Take an idle live worker, queueing in FIFO order behind earlier
  * callers if there is none, until `deadline` (CLOCK_MONOTONIC).
  * SCANPROC_CO_NONE means no worker is left alive at all. Every busy
@@ -3847,7 +3899,8 @@ static int scanproc_checkout(const struct timespec *deadline,
 
   pthread_mutex_lock(&scanproc_lock);
   *slot = NULL;
-  if (scanproc_alive == 0 && !scanproc_wait_for_respawn_locked()) {
+  if (scanproc_alive == 0 &&
+      (scanproc_tls_no_respawn_wait || !scanproc_wait_for_respawn_locked())) {
     pthread_mutex_unlock(&scanproc_lock);
     return SCANPROC_CO_NONE;
   }
@@ -3864,6 +3917,7 @@ static int scanproc_checkout(const struct timespec *deadline,
 
   scanproc_waiter_init(&w);
   w.queued = true;
+  w.no_respawn = scanproc_tls_no_respawn_wait;
   if (scanproc_wait_tail)
     scanproc_wait_tail->next = &w;
   else
@@ -3988,9 +4042,12 @@ static void scanproc_retire(struct scanproc *sp, const char *why,
   scanproc_retiring_n++;
   left = --scanproc_alive;
   if (left == 0) {
-    /* Hardened callers keep waiting for the replacement. */
+    /* Hardened callers keep waiting for the replacement, unless they
+     * must not (scanproc_tls_no_respawn_wait). */
     if (!scanproc_wait_for_respawn_locked())
       scanproc_fail_waiters_locked();
+    else
+      scanproc_fail_no_respawn_waiters_locked();
   } else {
     scanproc_handoff_idle_locked();
   }
@@ -5535,6 +5592,10 @@ static void fanexec_handle_event(const struct fanotify_event_metadata *md) {
    * all to be fed from here instead of from handle_scan_request()'s
    * open(path). That is the entire fix for gap 1: there is no second
    * open() for anyone to race. */
+  /* A fail-closed gate denies an incomplete scan anyway, so it must not
+   * stop reading events to wait for a replacement scan worker: see
+   * scanproc_tls_no_respawn_wait. */
+  scanproc_tls_no_respawn_wait = fanexec_fail_closed;
   perform_scan(md->fd, path, NULL, md->pid, false, NULL, &result);
 
   if (result.verdict == AV_VERDICT_MALICIOUS) {
