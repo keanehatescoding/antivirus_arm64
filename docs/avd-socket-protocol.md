@@ -332,15 +332,23 @@ it gets there.
     dies, its workers die with it and no replacement is possible, because
     a new supervisor cannot be forked safely from the running (threaded)
     daemon. Unhardened mode then scans in the daemon. Hardened mode reports
-    no verdict for every scan and, within about a second, starts avd's
-    ordinary shutdown; once in-flight scans have drained (at most their
-    request deadline) avd exits with status 1, so `Restart=on-failure` in
-    the shipped unit starts it again with a new supervisor. Until then the
-    kernel's own fail-open/fail-closed policy applies. The exception is a
-    running fanotify exec gate with `AVD_FANOTIFY_FAIL_CLOSED=1`: stopping
-    avd would release pending exec events as allowed and leave the marked
-    mounts ungated until the restart, so avd stays up instead, every gated
-    exec is denied, and it logs that it must be restarted by hand. A hardened replacement that cannot be probed because
+    no verdict for every scan, at once rather than at the request
+    deadline (no replacement can come, so nothing queues for one), and
+    within about a second starts avd's ordinary shutdown. avd exits with
+    status 1 once in-flight scans have drained, which can take longer than
+    their request deadline (a worker that missed it gets up to 2 s more to
+    exit), and `Restart=on-failure` in the shipped unit starts it again
+    with a new supervisor. Until then the kernel's own fail-open/fail-closed
+    policy applies. The exception is a running fanotify exec gate with
+    `AVD_FANOTIFY_FAIL_CLOSED=1`: stopping avd would release pending exec
+    events as allowed and leave the marked mounts ungated until the
+    restart, so avd stays up instead and every gated exec is denied. That
+    can include `systemctl` itself when `/` is marked, so the log line names
+    a recovery that runs nothing new: send avd `SIGTERM` from a process
+    that is already running, e.g. `kill -TERM <pid>` as a builtin of an
+    open root shell (or, as a last resort, `echo b > /proc/sysrq-trigger`).
+    avd then exits with status 1, which closes the gate and removes its
+    marks, and `Restart=on-failure` starts it again. A hardened replacement that cannot be probed because
     retired workers still hold the snapshot budget is kept and probed
     again for up to 30 s, not killed as faulty. Needs Linux 5.3+
     (`pidfd_open`).
