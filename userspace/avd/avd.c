@@ -2902,11 +2902,38 @@ static int scanproc_n;
 static int scanproc_alive; /* guarded by scanproc_lock */
 static struct scanproc_pending scanproc_pending[AVD_SCAN_PROCS_MAX];
 static int scanproc_pending_n; /* guarded by scanproc_lock */
+
 /* Workers being retired right now: out of scanproc_alive, not yet in
  * scanproc_pending. Together with the two it bounds what the respawn
  * thread may add (see scanproc_respawn_main()). Guarded by scanproc_lock. */
 static int scanproc_retiring_n;
 static pthread_mutex_t scanproc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A worker that was killed but not yet seen to exit: keep it in
+ * scanproc_pending, whether or not it holds snapshot budget, so the
+ * respawn thread's pending + retiring + alive < AVD_SCAN_PROCS_MAX check
+ * still counts it, and release `held` only once it is gone (see
+ * scanproc_reap_pending()). Takes ownership of `pidfd`. Takes
+ * scanproc_lock. */
+static void scanproc_track_unconfirmed(pid_t pid, int pidfd, size_t held) {
+  bool kept = false;
+
+  pthread_mutex_lock(&scanproc_lock);
+  if (scanproc_pending_n < AVD_SCAN_PROCS_MAX) {
+    scanproc_pending[scanproc_pending_n].pid = pid;
+    scanproc_pending[scanproc_pending_n].pidfd = pidfd;
+    scanproc_pending[scanproc_pending_n].held = held;
+    scanproc_pending_n++;
+    kept = true;
+  }
+  pthread_mutex_unlock(&scanproc_lock);
+  /* List full (not reachable: the respawn thread starts a worker only
+   * while a record is free for it): keep the pidfd and the charge rather
+   * than forget a process that may still hold budget. */
+  if (!kept)
+    fprintf(stderr, "avd: scan worker pid %d: retirement list full\n",
+            (int)pid);
+}
 
 /* The supervisor (see above). scanproc_sup_fd is used by one thread at a
  * time: scanproc_init() before any thread exists, then the respawn thread. */
@@ -3535,8 +3562,10 @@ static int scanproc_spawn(struct scanproc *out, bool hardened) {
             (int)m.pid);
     scanproc_pidfd_kill(fds[1]);
     close(fds[0]);
-    scanproc_pidfd_wait(fds[1], 2000);
-    close(fds[1]);
+    if (scanproc_pidfd_wait(fds[1], 2000))
+      close(fds[1]);
+    else
+      scanproc_track_unconfirmed((pid_t)m.pid, fds[1], 0);
     return -1;
   }
   out->pid = (pid_t)m.pid;
@@ -3751,7 +3780,10 @@ enum { SCANPROC_CO_OK, SCANPROC_CO_NONE, SCANPROC_CO_TIMEOUT };
  * callers queue for a replacement instead of being sent to the in-process
  * fallback. Called with scanproc_lock held. */
 static bool scanproc_wait_for_respawn_locked(void) {
-  return avd_scan_procs_harden && scanproc_respawn_run;
+  /* Not once the supervisor is gone: no replacement can come, and a
+   * caller held to its deadline for nothing ties up a fanotify responder
+   * that could have answered (denied, with a fail-closed gate) at once. */
+  return avd_scan_procs_harden && scanproc_respawn_run && !scanproc_sup_gone;
 }
 
 static void scanproc_waiter_init(struct scanproc_waiter *w) {
@@ -4465,31 +4497,18 @@ static bool scanproc_sweep_idle_locked(void) {
 }
 
 /* A worker the respawn thread built but will not use. Stop it; if it does
- * not exit in time, keep the budget it may hold charged until it does. */
+ * not exit in time, scanproc_track_unconfirmed() keeps it (and any budget
+ * it may hold) on the books until it does. */
 static void scanproc_discard_worker(struct scanproc *w, size_t held) {
   scanproc_pidfd_kill(w->pidfd);
   close(w->fd);
   w->fd = -1;
-  if (!scanproc_pidfd_wait(w->pidfd, 2000) && held) {
-    pthread_mutex_lock(&scanproc_lock);
-    if (scanproc_pending_n < AVD_SCAN_PROCS_MAX) {
-      scanproc_pending[scanproc_pending_n].pid = w->pid;
-      scanproc_pending[scanproc_pending_n].pidfd = w->pidfd;
-      scanproc_pending[scanproc_pending_n].held = held;
-      scanproc_pending_n++;
-      w->pidfd = -1;
-      held = 0;
-    }
-    pthread_mutex_unlock(&scanproc_lock);
-    if (held) { /* list full: keep the charge, see scanproc_retire() */
-      fprintf(stderr, "avd: scan worker pid %d: retirement list full\n",
-              (int)w->pid);
-      w->pidfd = -1;
-      held = 0;
-    }
+  if (!scanproc_pidfd_wait(w->pidfd, 2000)) {
+    scanproc_track_unconfirmed(w->pid, w->pidfd, held);
+    w->pidfd = -1;
+    return;
   }
-  if (w->pidfd >= 0)
-    close(w->pidfd);
+  close(w->pidfd);
   w->pidfd = -1;
   if (held)
     yara_snapshot_release(held);
@@ -4540,6 +4559,11 @@ static void scanproc_check_sup_locked(void) {
   if (poll(&pf, 1, 0) <= 0 || !(pf.revents & (POLLHUP | POLLERR | POLLNVAL)))
     return;
   scanproc_sup_gone = true;
+  /* Callers already queued on an empty pool were waiting for a
+   * replacement; release them now (SCANPROC_CO_NONE). With workers still
+   * alive they keep waiting for one of those to come back. */
+  if (scanproc_alive == 0)
+    scanproc_fail_waiters_locked();
   if (!avd_scan_procs_harden) {
     fprintf(stderr, "avd: scan supervisor is gone - workers cannot be "
                     "replaced; scans run in the daemon once none is left\n");
@@ -4552,7 +4576,12 @@ static void scanproc_check_sup_locked(void) {
     fprintf(stderr,
             "avd: scan supervisor is gone - no hardened worker can be started "
             "again. A fail-closed exec gate is active, so avd stays up and "
-            "denies rather than release it: restart avd to recover\n");
+            "denies rather than release it. To recover without running "
+            "anything from a marked mount, send SIGTERM from a process that "
+            "is already running, e.g. a root shell's builtin `kill -TERM %d`: "
+            "avd then exits 1, which lifts the gate, and Restart=on-failure "
+            "starts it again\n",
+            (int)getpid());
     return;
   }
   fprintf(stderr,

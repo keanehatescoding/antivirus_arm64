@@ -318,6 +318,22 @@ static int worker_hardened(pid_t pid) {
          !strcmp(nnp, "1") && !strcmp(sec, "2");
 }
 
+/* A scan on another thread, timed, so the main thread can act while it
+ * queues. */
+struct bg_scan {
+  const char *path;
+  struct scan_result r;
+  double t0, t1;
+};
+
+static void *bg_scan_main(void *arg) {
+  struct bg_scan *b = arg;
+
+  scan(b->path, &b->r);
+  b->t1 = now_s();
+  return NULL;
+}
+
 static int is_plain(int argc, char **argv) {
   return argc > 10 && !strcmp(argv[10], "plain");
 }
@@ -516,43 +532,66 @@ int main(int argc, char **argv) {
                  r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
   }
 
-  /* Fail closed: with the supervisor gone the workers die with it and no
-   * replacement can be built. A hardened daemon must not scan the file
-   * itself - it reports no verdict, within the request deadline. */
+  /* Fail closed when the pool is empty. While the supervisor lives (here
+   * stopped, so it cannot answer yet) a replacement may still come, and a
+   * hardened scan queues for it until its deadline. Once the supervisor
+   * is gone none can: a scan already queued is released at once, a new
+   * one does not queue, both report no verdict (never an in-process
+   * scan), and avd stops itself so systemd can restart it. */
   {
-    double t0;
+    double t0, waited;
+    pthread_t th;
+    struct bg_scan bg = {.path = argv[9]};
 
     avd_scan_timeout_secs = 2;
+    kill(scanproc_sup_pid, SIGSTOP);
+    for (int i = 0; i < scanproc_n; i++)
+      kill(scanprocs[i].pid, SIGKILL);
+    bad += check("pool drains while the supervisor is stopped",
+                 wait_alive(0, 10));
+    t0 = now_s();
+    scan(argv[9], &r);
+    waited = now_s() - t0;
+    bad += check("hardened with an empty pool: no verdict, not an in-process scan",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS);
+    /* Lower bound: it must queue for a replacement until its 2 s
+     * deadline, not give up the moment the pool is empty. Upper bound:
+     * it must not hang. */
+    bad += check("...and it waits for a replacement until the deadline",
+                 waited >= 1.5);
+    bad += check("...and it gives up by the request deadline", waited < 6.0);
+
     /* With nothing able to build a worker again, a hardened daemon must
      * not sit there answering "no verdict" forever: it stops itself with
      * SIGTERM (main()'s handler turns that into exit 1, and systemd
      * restarts it). Catch the signal here instead of dying of it. */
     signal(SIGTERM, on_term);
     scanproc_exit_on_sup_lost = true;
+    avd_scan_timeout_secs = 8;
+    bg.t0 = now_s();
+    if (pthread_create(&th, NULL, bg_scan_main, &bg) != 0)
+      return 1;
+    usleep(500000); /* let it queue */
     kill(scanproc_sup_pid, SIGKILL);
-    bad += check("pool drains when the supervisor dies", wait_alive(0, 10));
+    pthread_join(th, NULL);
+    bad += check("supervisor lost: a queued scan reports no verdict",
+                 bg.r.unavailable && bg.r.verdict != AV_VERDICT_MALICIOUS);
+    bad += check("...and is released at once, not at its 8 s deadline",
+                 bg.t1 - bg.t0 < 4.0);
     {
-      int waited = 0;
+      int n = 0;
 
-      while (!got_term && waited++ < 50)
+      while (!got_term && n++ < 50)
         usleep(100000);
       bad += check("hardened: supervisor loss stops avd for a restart",
                    scanproc_sup_lost == 1 && got_term == 1);
     }
     t0 = now_s();
     scan(argv[9], &r);
-    bad += check("hardened with an empty pool: no verdict, not an in-process scan",
-                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS);
-    {
-      double waited = now_s() - t0;
-
-      /* Lower bound: the request must queue for a replacement until its
-       * 2 s deadline, not give up the moment the pool is empty. Upper
-       * bound: it must not hang. */
-      bad += check("...and it waits for a replacement until the deadline",
-                   waited >= 1.5);
-      bad += check("...and it gives up by the request deadline", waited < 6.0);
-    }
+    waited = now_s() - t0;
+    bad += check("supervisor lost: a new scan reports no verdict without queueing",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS &&
+                     waited < 0.5);
   }
   scanproc_shutdown();
   return bad != 0;
