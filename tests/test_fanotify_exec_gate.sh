@@ -354,16 +354,23 @@ else
     fail "fanexec_main() routes only $n_abort failure(s) through fanexec_abort() - expected >= 4"
 fi
 
-# The flag is only meaningful if perform_scan() actually raises it on
-# the paths that fail open. Checked against the real function body so
-# that deleting one of these branches shows up here rather than as a
-# quietly-permissive gate.
-SCAN_BODY="$(awk '/^static void perform_scan\(/{in_body=1} in_body{print} in_body && /^}/{exit}' "$AVD" | strip_c_comments)"
+# The flag is only meaningful if the scan actually raises it on the
+# paths that fail open. Checked against the real function body so that
+# deleting one of these branches shows up here rather than as a
+# quietly-permissive gate. Since #144 those paths live in scan_core():
+# perform_scan() only dispatches (scan_dispatch(), in-process or to a
+# worker) and applies the side effects.
+SCAN_BODY="$(extract_c_func "$AVD" scan_core | strip_c_comments)"
+if [ -z "$SCAN_BODY" ]; then
+    # Every check below reads SCAN_BODY; an empty one would let the
+    # "must not contain" checks pass on nothing.
+    fail "scan_core() not found in avd.c - the checks below would be vacuous"
+fi
 n_incomplete="$(grep -c 'incomplete = true' <<<"$SCAN_BODY" || true)"
 if [ "$n_incomplete" -ge 6 ]; then
-    pass "perform_scan() flags its fail-open paths as incomplete ($n_incomplete sites)"
+    pass "scan_core() flags its fail-open paths as incomplete ($n_incomplete sites)"
 else
-    fail "perform_scan() flags only $n_incomplete fail-open path(s) - expected >= 6"
+    fail "scan_core() flags only $n_incomplete fail-open path(s) - expected >= 6"
 fi
 # The size gates are policy, not failure: YARA still scans an
 # over-cap file, and treating it as inconclusive would make
@@ -373,17 +380,33 @@ if grep -B3 'incomplete = true' <<<"$SCAN_BODY" | grep -qE 'size_ok|== -2'; then
 else
     pass "size gates are not treated as scan failures"
 fi
-# Every other caller must keep the old fail-open behaviour: the field
-# is additive, and reading it anywhere else would change verdicts on
-# the netlink and on-demand paths.
-for fn in handle_scan_request cmd_scan; do
-    body="$(extract_c_func "$AVD" "$fn" | strip_c_comments)"
-    if [ -n "$body" ] && grep -q 'incomplete' <<<"$body"; then
-        fail "$fn() reads .incomplete - changes fail-open behaviour outside the gate"
-    else
-        pass "$fn() is unchanged by the incomplete flag (still fails open)"
-    fi
-done
+# The netlink path must keep the old fail-open behaviour: the field is
+# additive, and reading it there would change the kernel's verdicts.
+body="$(extract_c_func "$AVD" handle_scan_request | strip_c_comments)"
+if [ -z "$body" ]; then
+    fail "handle_scan_request() not found in avd.c"
+elif grep -q 'incomplete' <<<"$body"; then
+    fail "handle_scan_request() reads .incomplete - changes fail-open behaviour outside the gate"
+else
+    pass "handle_scan_request() is unchanged by the incomplete flag (still fails open)"
+fi
+# The on-demand SCAN verb does read it, on purpose since #145: a CLEAN
+# that did not finish is reported as its own verdict word, INCOMPLETE
+# (docs/avd-socket-protocol.md, "SCAN verdicts"), and avctl exits 1 on
+# it. What must hold is that an unfinished scan is never reported as
+# CLEAN, while a detection still wins over an inconclusive layer.
+body="$(extract_c_func "$AVD" cmd_scan | strip_c_comments)"
+# The verdict word is a ternary chain that clang-format spreads over
+# lines, so match it on the body with whitespace collapsed: MALICIOUS
+# first, then INCOMPLETE, and CLEAN only as the last resort.
+body_flat="$(tr -s '[:space:]' ' ' <<<"$body")"
+if [ -z "$body" ]; then
+    fail "cmd_scan() not found in avd.c"
+elif grep -qF 'result.verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : result.incomplete ? "INCOMPLETE" : "CLEAN"' <<<"$body_flat"; then
+    pass "cmd_scan() reports an unfinished scan as INCOMPLETE, never CLEAN"
+else
+    fail "cmd_scan() no longer maps result.incomplete to INCOMPLETE (after MALICIOUS) - an unfinished scan could read as CLEAN"
+fi
 
 # The QEMU fail-closed case (issue #51) forces an incomplete scan by
 # running avd with a 1s YARA budget. That only works if the budget is
@@ -411,11 +434,25 @@ fi
 # survives that shape of change. The tunable half is the point (the
 # fail-closed QEMU case sets a 1s budget): SCAN_TIMEOUT_SECS) must stay
 # absent so a hardcoded compiled-in default still fails here.
-if grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" | grep -q 'avd_scan_timeout_secs' \
-    && ! grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" | grep -q 'SCAN_TIMEOUT_SECS)'; then
-    pass "perform_scan() scans under the tunable budget, not the compiled-in default"
+# Since #145 the call (now in scan_core()) takes scan_yara_timeout_secs(),
+# which returns avd_scan_timeout_secs in-process and, in a scan worker,
+# shortens it to fit the request's deadline but never lengthens it. So
+# accept either the tunable itself or that helper - and then hold the
+# helper to the same rule: it must cap at the tunable and must not
+# reach for the compiled-in default.
+YARA_TAIL="$(grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" || true)"
+TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
+if grep -q 'SCAN_TIMEOUT_SECS)' <<<"$YARA_TAIL"; then
+    fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
+elif grep -q 'avd_scan_timeout_secs' <<<"$YARA_TAIL"; then
+    pass "scan_core() scans under the tunable budget, not the compiled-in default"
+elif grep -q 'scan_yara_timeout_secs()' <<<"$YARA_TAIL" \
+    && grep -q 'return avd_scan_timeout_secs;' <<<"$TIMEOUT_FN_BODY" \
+    && grep -qE 'if \(secs > avd_scan_timeout_secs\)' <<<"$TIMEOUT_FN_BODY" \
+    && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
+    pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), capped at it)"
 else
-    fail "perform_scan() does not use avd_scan_timeout_secs as its YARA budget"
+    fail "scan_core() does not bound YARA by avd_scan_timeout_secs"
 fi
 # 0 would disable YARA's timeout entirely (verified: timeout=0 means no
 # limit), turning a typo into an unbounded scan holding a suspended
@@ -519,6 +556,15 @@ else
         "${RUNNER[@]}" "$BUILD_DIR/fanotify_exec_gate" \
             "$BUILD_DIR/fanotify_cold_child" 2>&1 | sed 's/^/    /'
         rc="${PIPESTATUS[0]}"
+        # pkexec itself exits 126 when the authentication dialog is
+        # dismissed and 127 when it cannot authorize at all (no polkit
+        # agent - e.g. a push from a non-interactive session). Either way
+        # the harness never ran as root: that is "could not get root",
+        # the harness's own 77, not a harness that ran and disagreed.
+        if [ "${RUNNER[0]:-}" = "pkexec" ] && { [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; }; then
+            echo "  (pkexec could not authorize - exit $rc; treating as no root)"
+            rc=77
+        fi
         if [ "$rc" -eq 0 ]; then
             pass "live FAN_OPEN_EXEC_PERM checks (see output above)"
         else
