@@ -460,17 +460,32 @@ fi
 # reach for the compiled-in default. "Cap" means the whole clamp, not
 # just its condition: the guarded line must assign the tunable, nothing
 # after it may touch secs again, and the function must return secs.
+# The one-second floor before it is held the same way: 0 would hand
+# YARA "no timeout at all" (see the tunable check below).
 YARA_TAIL="$(grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" || true)"
 TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
-# Everything from the clamp's condition to the end of the function.
+# Everything from the floor's / the cap's condition to the end of the
+# function.
+TIMEOUT_FLOOR="$(awk '/if \(secs < 1\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
 TIMEOUT_CLAMP="$(awk '/if \(secs > avd_scan_timeout_secs\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
+# Every write to secs, one per match rather than per line (so two on a
+# line count twice): plain and compound assignment, prefix and postfix
+# ++/--. Comparisons (==, <=, >=, !=) do not match.
+count_secs_writes() {
+    grep -oE '(\+\+|--)[[:space:]]*\<secs\>|\<secs[[:space:]]*(\+\+|--)|\<secs[[:space:]]*([-+*/%&|^]|<<|>>)?=([^=]|$)' \
+        | wc -l
+}
 timeout_clamp_ok() {
-    # Condition, then the guarded assignment on the next line.
+    # Each condition, then its guarded assignment on the next line.
+    grep -A1 -E 'if \(secs < 1\)' <<<"$TIMEOUT_FLOOR" \
+        | tail -n1 | grep -qE '^[[:space:]]*secs = 1;[[:space:]]*$' || return 1
     grep -A1 -E 'if \(secs > avd_scan_timeout_secs\)' <<<"$TIMEOUT_CLAMP" \
-        | tail -n1 | grep -qE '^[[:space:]]*secs = avd_scan_timeout_secs;' || return 1
-    # No later write to secs (the assignment itself is the only one).
-    [ "$(grep -cE '\<secs[[:space:]]*([-+*/]?=[^=]|\+\+|--)' <<<"$TIMEOUT_CLAMP")" -eq 1 ] || return 1
-    # The capped value is what is returned.
+        | tail -n1 | grep -qE '^[[:space:]]*secs = avd_scan_timeout_secs;[[:space:]]*$' || return 1
+    # From the floor on, exactly those two writes, the floor's first: the
+    # cap's own assignment must be the only write from the cap on.
+    [ "$(count_secs_writes <<<"$TIMEOUT_FLOOR")" -eq 2 ] || return 1
+    [ "$(count_secs_writes <<<"$TIMEOUT_CLAMP")" -eq 1 ] || return 1
+    # The clamped value is what is returned.
     grep -qE 'return (\(int\))?secs;' <<<"$TIMEOUT_CLAMP"
 }
 if grep -q 'SCAN_TIMEOUT_SECS)' <<<"$YARA_TAIL"; then
@@ -481,9 +496,9 @@ elif grep -q 'scan_yara_timeout_secs()' <<<"$YARA_TAIL" \
     && grep -q 'return avd_scan_timeout_secs;' <<<"$TIMEOUT_FN_BODY" \
     && timeout_clamp_ok \
     && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
-    pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), capped at it)"
+    pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), clamped to [1, tunable])"
 else
-    fail "scan_core() does not bound YARA by avd_scan_timeout_secs"
+    fail "scan_core() does not bound YARA to [1, avd_scan_timeout_secs] seconds"
 fi
 # 0 would disable YARA's timeout entirely (verified: timeout=0 means no
 # limit), turning a typo into an unbounded scan holding a suspended
