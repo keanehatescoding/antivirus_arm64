@@ -40,7 +40,8 @@
 #
 # Usage:
 #   tests/test_fanotify_exec_gate.sh
-#   AV_FANOTIFY_LIVE_REQUIRED=1 tests/test_fanotify_exec_gate.sh   # CI
+#   AV_FANOTIFY_LIVE_REQUIRED=1 tests/test_fanotify_exec_gate.sh
+#   AV_FANOTIFY_STATIC_ONLY=1 tests/test_fanotify_exec_gate.sh     # CI lint
 #
 # AV_FANOTIFY_LIVE_REQUIRED=1 turns a skipped live half - no root, or a
 # kernel without CONFIG_FANOTIFY_ACCESS_PERMISSIONS - from a loud
@@ -50,11 +51,24 @@
 # fails: an unsupported kernel is not evidence about avd's code, but a
 # harness that ran and disagreed is.
 #
+# AV_FANOTIFY_STATIC_ONLY=1 runs part 1 only and says so: no harness is
+# built and nothing asks for root. It exists for the lint workflow, so
+# the static invariants are checked on every PR - before it they ran
+# only from the local pre-push hook, and three of them read a moved
+# function body unnoticed from #144 until #168. It cannot be combined with
+# AV_FANOTIFY_LIVE_REQUIRED=1, which asks for the opposite.
+#
 set -u
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD="$REPO_ROOT/userspace/avd/avd.c"
 LIVE_REQUIRED="${AV_FANOTIFY_LIVE_REQUIRED:-0}"
+STATIC_ONLY="${AV_FANOTIFY_STATIC_ONLY:-0}"
+
+if [ "$STATIC_ONLY" = "1" ] && [ "$LIVE_REQUIRED" = "1" ]; then
+    echo "AV_FANOTIFY_STATIC_ONLY=1 and AV_FANOTIFY_LIVE_REQUIRED=1 contradict each other" >&2
+    exit 2
+fi
 
 PASS=0
 FAIL=0
@@ -502,6 +516,15 @@ else
 fi
 
 # --- part 2: the mechanism, against a real kernel ---
+
+if [ "$STATIC_ONLY" = "1" ]; then
+    echo
+    echo "  (AV_FANOTIFY_STATIC_ONLY=1: live FAN_OPEN_EXEC_PERM checks not run)"
+    echo
+    echo "=== $PASS passed, $FAIL failed (static checks only) ==="
+    [ "$FAIL" -eq 0 ]
+    exit
+fi
 
 section "#2: live FAN_OPEN_EXEC_PERM behaviour"
 

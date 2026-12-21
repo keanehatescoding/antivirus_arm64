@@ -81,6 +81,17 @@ jobs:
             python3 -m unittest discover -s tests \
             -p test_build_dependencies.py -v
 
+      # The exec gate's static invariants (#2): source-level checks on
+      # avd.c and tests/qemu-boot/init.c that need no build and no root.
+      # Before this step they ran only from the local pre-push hook,
+      # which is how three of them went stale after #144 without anyone
+      # noticing. The live FAN_OPEN_EXEC_PERM half needs root and a
+      # permission-event kernel, so it stays local
+      # (AV_FANOTIFY_STATIC_ONLY=1 skips it explicitly, rather than
+      # depending on whether this runner has pkexec).
+      - name: fanotify exec gate static checks (#2)
+        run: AV_FANOTIFY_STATIC_ONLY=1 tests/test_fanotify_exec_gate.sh
+
       - name: cppcheck av/ (kernel module)
         run: |
           cppcheck --quiet --enable=warning,style,performance \
