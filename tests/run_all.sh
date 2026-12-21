@@ -85,6 +85,12 @@ echo "### test_wire_escape.sh (control-protocol percent-escaping, #59/#64) ###"
 "$REPO_ROOT/tests/test_wire_escape.sh" || FAIL=1
 
 echo
+echo "### test_quarantine_meta_overlong.sh (sidecar field-injection / truncation, #59) ###"
+# Pure userspace: extracts read_quarantine_meta() from avd.c and checks it
+# refuses an over-long or unterminated sidecar line.
+"$REPO_ROOT/tests/test_quarantine_meta_overlong.sh" || FAIL=1
+
+echo
 echo "### test_scanproc_harden.sh (scan-worker privilege drop + seccomp, #102) ###"
 # Needs root (changes uid, drops capabilities): runs under the pkexec
 # elevation above on aarch64, and skips itself on an unprivileged host.
