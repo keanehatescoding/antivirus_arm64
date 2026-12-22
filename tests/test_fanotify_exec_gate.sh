@@ -112,6 +112,73 @@ strip_c_comments() {
         print out
     }'
 }
+# Blank out string literals (keeping the quotes) so text inside them can
+# not pass for code: brace counting and assignment matching read this.
+strip_c_strings() {
+    sed -E 's/"([^"\\]|\\.)*"/""/g'
+}
+# One line per real "->incomplete = true;" / ".incomplete = true;" in a
+# comment-stripped C body on stdin (string literals do not count), giving
+# the statement or condition just before it - the site's identity - with
+# whitespace collapsed. Two sites behind the same statement print it
+# twice.
+incomplete_sites() {
+    awk '
+    function code(s) { gsub(/"([^"\\]|\\.)*"/, "\"\"", s); return s }
+    function trim(s) { gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+    { raw[NR] = $0 }
+    END {
+        for (i = 1; i <= NR; i++) {
+            line = code(raw[i]); n = 0
+            while (match(line, /(->|\.)incomplete = true;/)) {
+                n++; line = substr(line, RSTART + RLENGTH)
+            }
+            if (n == 0) continue
+            # Walk back over blank lines to the previous statement, and
+            # take every line of it: stop at a line that ends one.
+            a = ""; j = i - 1; first = 1
+            while (j >= 1) {
+                t = trim(code(raw[j]))
+                if (t == "") { j--; continue }
+                if (!first && t ~ /[;{}:]$/) break
+                a = trim(raw[j]) (a == "" ? "" : " " a); first = 0; j--
+            }
+            for (k = 0; k < n; k++) print a
+        }
+    }'
+}
+# Rest of the C block that contains the first line matching the fixed
+# string $1, from that line to just before the brace that closes it.
+# Empty when no line matches.
+c_rest_of_block() {
+    CRB_PAT="$1" awk '
+    BEGIN { pat = ENVIRON["CRB_PAT"] }
+    function code(s) { gsub(/"([^"\\]|\\.)*"/, "\"\"", s); return s }
+    !on && index($0, pat) { on = 1; d = 0 }
+    on {
+        s = code($0)
+        for (c = 1; c <= length(s); c++) {
+            ch = substr(s, c, 1)
+            if (ch == "{") d++
+            else if (ch == "}" && --d < 0) exit
+        }
+        print
+    }'
+}
+# Brace depth before each line ("depth<TAB>line"), string literals
+# blanked; the function's own opening brace takes its body to depth 1.
+c_depths() {
+    awk '
+    function code(s) { gsub(/"([^"\\]|\\.)*"/, "\"\"", s); return s }
+    {
+        printf "%d\t%s\n", d, $0
+        s = code($0)
+        for (c = 1; c <= length(s); c++) {
+            ch = substr(s, c, 1)
+            if (ch == "{") d++; else if (ch == "}") d--
+        }
+    }'
+}
 
 # --- part 1: the invariant that is the entire point of the redesign ---
 
@@ -380,23 +447,56 @@ if [ -z "$SCAN_BODY" ]; then
     # "must not contain" checks pass on nothing.
     fail "scan_core() not found in avd.c - the checks below would be vacuous"
 fi
-# An exact count, not a lower bound: removing any one site must fail
-# here. A change that adds or removes a fail-open path on purpose
-# updates SCAN_CORE_INCOMPLETE_SITES in the same commit.
-SCAN_CORE_INCOMPLETE_SITES=13
-n_incomplete="$(grep -c 'incomplete = true' <<<"$SCAN_BODY" || true)"
-if [ "$n_incomplete" -eq "$SCAN_CORE_INCOMPLETE_SITES" ]; then
-    pass "scan_core() flags its fail-open paths as incomplete ($n_incomplete sites)"
+# The fail-open sites, each named by the statement just before it (see
+# incomplete_sites()). A list, not a count: a site removed and another
+# added keeps the count but not the list, and a string literal holding
+# the text is not a site. A change that adds, removes or rewords a
+# fail-open path on purpose updates this list in the same commit.
+EXPECTED_INCOMPLETE_SITES="$(cat <<'SITES'
+fprintf(stderr, "avd: sha256 of \"%s\" failed - hash unavailable\n", path);
+if (!compiled_rules) {
+fprintf(stderr, "avd: lseek(\"%s\", SEEK_SET) before YARA scan failed: " "%s - failing open\n", path, strerror(errno));
+fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)owner_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE);
+fprintf(stderr, "avd: fstat(\"%s\") before YARA scan failed: %s - " "failing open\n", path, strerror(errno));
+fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)yara_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE);
+fprintf(stderr, "avd: YARA snapshot budget exhausted - " "skipping YARA scan of \"%s\" (%zu bytes), failing open\n", path, scan_len);
+fprintf(stderr, "avd: malloc(%zu) for YARA scan of \"%s\" failed - " "failing open\n", scan_len, path);
+if (fstat(fd, &yara_st) != 0 || yara_st.st_size != 0)
+fprintf(stderr, "avd: yr_rules_scan_mem(\"%s\") failed: error %d\n", path, ret);
+fprintf(stderr, "avd: YARA scan of \"%s\" raced a file change " "(scanned %zu of %zu bytes) - marking incomplete\n", path, total, scan_len);
+fprintf(stderr, "avd: fuzzy hash of \"%s\" failed\n", path);
+fprintf(stderr, "avd: TLSH hash of \"%s\" failed\n", path);
+SITES
+)"
+ACTUAL_INCOMPLETE_SITES="$(incomplete_sites <<<"$SCAN_BODY")"
+if [ "$ACTUAL_INCOMPLETE_SITES" = "$EXPECTED_INCOMPLETE_SITES" ]; then
+    pass "scan_core() flags each of its $(wc -l <<<"$EXPECTED_INCOMPLETE_SITES") fail-open paths as incomplete"
 else
-    fail "scan_core() has $n_incomplete 'incomplete = true' site(s), expected $SCAN_CORE_INCOMPLETE_SITES - a fail-open path lost its flag, or one was added/removed without updating SCAN_CORE_INCOMPLETE_SITES"
+    fail "scan_core()'s fail-open sites differ from EXPECTED_INCOMPLETE_SITES (< expected, > actual) - a path lost its flag, or one was changed without updating the list"
+    diff <(echo "$EXPECTED_INCOMPLETE_SITES") <(echo "$ACTUAL_INCOMPLETE_SITES") | grep '^[<>]' | sed 's/^/      /'
 fi
-# The size gates are policy, not failure: YARA still scans an
-# over-cap file, and treating it as inconclusive would make
-# fail-closed deny every large binary on a marked mount.
-if grep -B3 'incomplete = true' <<<"$SCAN_BODY" | grep -qE 'size_ok|== -2'; then
-    fail "a size gate is flagged incomplete - fail-closed would deny large binaries"
+# The size skips differ, as docs/avd-socket-protocol.md says. Skipping
+# only the sha256 (file over the cap, or grown past it mid-read) is
+# policy, not failure: YARA still decides, so the result stays complete
+# - otherwise fail-closed would deny every large binary on a marked
+# mount. Skipping YARA over the same cap leaves no content verdict at
+# all, so that sets INCOMPLETE (both YARA over-cap branches are in the
+# site list above). Each branch must be found before its body counts.
+for msg in "skipping sha256 hash - file is" "file grew over the %d cap"; do
+    rest="$(c_rest_of_block "$msg" <<<"$SCAN_BODY")"
+    if [ -z "$rest" ]; then
+        fail "scan_core()'s sha256 size-skip branch (\"$msg\") not found - the check would be vacuous"
+    elif grep -qE '(->|\.)incomplete = true;' <<<"$(strip_c_strings <<<"$rest")"; then
+        fail "scan_core()'s sha256 size skip (\"$msg\") sets incomplete - fail-closed would deny large binaries"
+    else
+        pass "scan_core()'s sha256 size skip (\"$msg\") keeps the result complete"
+    fi
+done
+n_yara_cap="$(grep -c 'skipping YARA scan - file is .*over the %d cap' <<<"$ACTUAL_INCOMPLETE_SITES" || true)"
+if [ "$n_yara_cap" -eq 2 ]; then
+    pass "scan_core()'s YARA size skips (both) set incomplete"
 else
-    pass "size gates are not treated as scan failures"
+    fail "scan_core() flags $n_yara_cap of its 2 YARA size skips as incomplete"
 fi
 # The netlink path must keep the old fail-open behaviour: the field is
 # additive, and reading it there would change the kernel's verdicts.
@@ -464,6 +564,7 @@ fi
 # YARA "no timeout at all" (see the tunable check below).
 YARA_TAIL="$(grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" || true)"
 TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
+TIMEOUT_DEPTHS="$(c_depths <<<"$TIMEOUT_FN_BODY")"
 # Everything from the floor's / the cap's condition to the end of the
 # function.
 TIMEOUT_FLOOR="$(awk '/if \(secs < 1\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
@@ -475,7 +576,33 @@ count_secs_writes() {
     grep -oE '(\+\+|--)[[:space:]]*\<secs\>|\<secs[[:space:]]*(\+\+|--)|\<secs[[:space:]]*([-+*/%&|^]|<<|>>)?=([^=]|$)' \
         | wc -l
 }
+# The line matching ERE $1 must occur exactly once in the helper, at its
+# top level (depth 1: not inside a block that might not run), right
+# after a line that ends a statement or block (not under a brace-less
+# "if (0)"), with a line matching ERE $2 next.
+timeout_guarded_once() {
+    # Patterns through the environment: awk -v would eat their backslashes.
+    TG_COND="$1" TG_BODY="$2" awk -F'\t' '
+    BEGIN { cond = ENVIRON["TG_COND"]; body = ENVIRON["TG_BODY"] }
+    { d[NR] = $1; l[NR] = $2 }
+    END {
+        for (i = 1; i <= NR; i++) if (l[i] ~ cond) { n++; at = i }
+        if (n != 1 || d[at] != 1 || l[at + 1] !~ body) exit 1
+        for (j = at - 1; j >= 1 && l[j] ~ /^[ \t]*$/; j--) ;
+        if (j < 1 || l[j] !~ /[;{}][ \t]*$/) exit 1
+    }' <<<"$TIMEOUT_DEPTHS"
+}
 timeout_clamp_ok() {
+    # The in-process / no-deadline guard returns the tunable, and that is
+    # the only return of it: an earlier one would skip the deadline
+    # shortening for a worker. Two returns in all: that one and secs.
+    timeout_guarded_once '^[ \t]*if \(!scanproc_child_mode \|\| !scanproc_child_have_deadline\)[ \t]*$' \
+        '^[ \t]*return avd_scan_timeout_secs;[ \t]*$' || return 1
+    [ "$(grep -oE '\<return\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" | wc -l)" -eq 2 ] || return 1
+    # Floor and cap: each once, unconditional, with its assignment.
+    timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$' || return 1
+    timeout_guarded_once '^[ \t]*if \(secs > avd_scan_timeout_secs\)[ \t]*$' \
+        '^[ \t]*secs = avd_scan_timeout_secs;[ \t]*$' || return 1
     # Each condition, then its guarded assignment on the next line.
     grep -A1 -E 'if \(secs < 1\)' <<<"$TIMEOUT_FLOOR" \
         | tail -n1 | grep -qE '^[[:space:]]*secs = 1;[[:space:]]*$' || return 1
@@ -493,7 +620,6 @@ if grep -q 'SCAN_TIMEOUT_SECS)' <<<"$YARA_TAIL"; then
 elif grep -q 'avd_scan_timeout_secs' <<<"$YARA_TAIL"; then
     pass "scan_core() scans under the tunable budget, not the compiled-in default"
 elif grep -q 'scan_yara_timeout_secs()' <<<"$YARA_TAIL" \
-    && grep -q 'return avd_scan_timeout_secs;' <<<"$TIMEOUT_FN_BODY" \
     && timeout_clamp_ok \
     && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
     pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), clamped to [1, tunable])"
