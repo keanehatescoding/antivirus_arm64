@@ -118,6 +118,19 @@ point is not trusting anything in-flight you can't get a verdict for),
 but worth knowing before you flip it live rather than discovering it
 by watching your own shell die.
 
+**A fail-closed kill applies only to the image that went unverified.**
+Because the kill comes asynchronously, the process may already have
+exec'd something else by the time the work item gets no verdict. av.ko
+records the task's `self_exec_id` at the exec hook. If the task has
+exec'd again since, a fail-closed kill is skipped and logged as
+`event=suppressed action=none type=fail-closed ... superseded=exec`,
+and the new image is judged by its own exec's work item. This applies
+to no-verdict kills only. A file the daemon or a signature *convicted*
+did run, so the process is killed whatever it runs now: exec'ing
+something harmless straight after must not be a way out. A script
+exec'd through its interpreter commits once and a failed exec not at
+all, so neither counts as exec'ing again.
+
 ## Commands
 
 | Command | Direction | Purpose |

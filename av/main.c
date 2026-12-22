@@ -666,6 +666,10 @@ struct av_work {
                     * av_behavior_record_exec()'s comment for why this
                     * is needed to distinguish a genuine pid reuse from
                     * the same process exec'ing again. */
+  u64 exec_id;     /* current->self_exec_id at the hook, i.e. before this
+                    * exec commits (begin_new_exec() adds one). A value
+                    * above exec_id + 1 at kill time means the process
+                    * has exec'd another image since - see av_kill(). */
   struct file *file; /* bprm->file - the file the kernel itself
                       * opened for this exec - pinned with
                       * get_file() in handler_pre_bprm_check() (a
@@ -1140,7 +1144,8 @@ static struct proc_dir_entry *daemon_policy_proc_entry;
  * parseable for any future log aggregation. Kept on one line per
  * event deliberately. */
 static void av_kill(struct pid *target_pid, const char *path, const char *type,
-                    const char *reason, const struct av_file_identity *ident) {
+                    const char *reason, const struct av_file_identity *ident,
+                    const u64 *exec_id) {
   struct task_struct *task;
   char *protected_path;
   char *esc_path;
@@ -1195,6 +1200,25 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
 
   rcu_read_lock();
   task = pid_task(target_pid, PIDTYPE_PID);
+  /* `exec_id` (fail-closed kills only): no verdict was reached about
+   * THIS exec's file, and the policy is to kill the image that ran it.
+   * If the process has exec'd again since (self_exec_id moved past the
+   * one commit this exec accounts for), the image it runs now is not
+   * the one under review and produced no result of its own here - its
+   * own exec gets its own work item and its own verdict. So it is not
+   * killed. Convictions pass NULL and still kill: a convicted file did
+   * run, and exec'ing something harmless straight after must not be a
+   * way out. Read just before send_sig(), under the same RCU section, to
+   * keep the window between check and kill as small as it can be
+   * without exec_update_lock (which sleeps). A script exec commits once
+   * (for its interpreter) and a failed one not at all, so neither reads
+   * as "exec'd again". */
+  if (task && exec_id && READ_ONCE(task->self_exec_id) > *exec_id + 1) {
+    pr_alert("kernel-av: event=suppressed action=none type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d superseded=exec\n",
+             type, log_path, esc_reason, pid_nr(target_pid));
+    task = NULL;
+  }
   if (task) {
     /* The only current callers always pass &ident (a local struct,
      * never NULL) - but av_kill() takes a pointer and this is a
@@ -1392,7 +1416,7 @@ static void av_work_fn(struct work_struct *w) {
 
   if (av_sigtable_match(&digest, sig_name, sizeof(sig_name))) {
     snprintf(reason, sizeof(reason), "signature:%s", sig_name);
-    av_kill(aw->target_pid, abs_path, "signature", reason, &ident);
+    av_kill(aw->target_pid, abs_path, "signature", reason, &ident, NULL);
     goto out;
   }
 
@@ -1424,7 +1448,7 @@ static void av_work_fn(struct work_struct *w) {
     }
     if (nl_ret == 0 && verdict == AV_VERDICT_MALICIOUS) {
       snprintf(reason, sizeof(reason), "daemon:%s", rule_name);
-      av_kill(aw->target_pid, abs_path, "daemon", reason, &ident);
+      av_kill(aw->target_pid, abs_path, "daemon", reason, &ident, NULL);
     } else if (nl_ret == 0 && verdict == AV_VERDICT_UNAVAILABLE) {
       /* No verdict for the inode we hashed. Either avd answered
        * UNAVAILABLE - the path names a different file now
@@ -1437,7 +1461,7 @@ static void av_work_fn(struct work_struct *w) {
       if (atomic_read(&av_daemon_fail_closed)) {
         av_kill(aw->target_pid, abs_path, "fail-closed",
                 have_sid ? "daemon-unavailable" : "identity-unavailable",
-                &ident);
+                &ident, &aw->exec_id);
       } else {
         pr_warn_ratelimited("kernel-av: event=unverified type=daemon "
                             "path=\"%s\" pid=%d sha256=%s dev=%u:%u ino=%lu "
@@ -1476,7 +1500,8 @@ static void av_work_fn(struct work_struct *w) {
        * mode changes what "inconclusive" means, not those existing
        * safety rails. */
       snprintf(reason, sizeof(reason), "no-verdict:err=%d", nl_ret);
-      av_kill(aw->target_pid, abs_path, "fail-closed", reason, &ident);
+      av_kill(aw->target_pid, abs_path, "fail-closed", reason, &ident,
+              &aw->exec_id);
     } else {
       /* -ENOTCONN (no daemon), -ETIMEDOUT, or another error -
        * fail open (the default - see the policy comment above this
@@ -1579,6 +1604,7 @@ static int handler_pre_bprm_check(struct kprobe *p, struct pt_regs *regs) {
   aw->target_pid = get_task_pid(current, PIDTYPE_PID);
   aw->tgid = task_tgid_nr(current);
   aw->start_time = current->start_time;
+  aw->exec_id = READ_ONCE(current->self_exec_id);
   INIT_WORK(&aw->work, av_work_fn);
   queue_work(av_wq, &aw->work);
 

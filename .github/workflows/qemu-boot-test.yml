@@ -441,6 +441,16 @@ jobs:
             exit 1
           fi
 
+          # A fail-closed (no-verdict) kill must not land on an image the
+          # process exec'd after the one that went unverified.
+          if ! grep -q "QEMU_TEST: fail-closed successor-image check passed" \
+               serial.log; then
+            echo "::error::init reported PASS but the fail-closed" \
+                 "successor-image case never printed its marker - the" \
+                 "case was skipped or removed."
+            exit 1
+          fi
+
           if ! grep -q "QEMU_TEST: fanotify exec gate integration check passed" \
                serial.log; then
             echo "::error::init reported PASS but the fanotify exec gate" \

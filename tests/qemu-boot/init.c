@@ -329,6 +329,21 @@ static void write_param_int(const char *path, int val) {
   close(fd);
 }
 
+/* Writes `text` to an existing /proc or /sys file (no O_CREAT/O_TRUNC,
+ * which such files do not take). */
+static void write_proc_str(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY);
+  size_t n = strlen(text);
+
+  if (fd < 0)
+    die("open proc file");
+  if (write(fd, text, n) != (ssize_t)n) {
+    close(fd);
+    die("write proc file");
+  }
+  close(fd);
+}
+
 /* Writes `n` copies of byte `c` to `path` (0700, like write_file()).
  * Used for the #51 slow-scan fixture below: an 8KB file of identical
  * bytes is content only a calibration rule cares about, and a fixed
@@ -851,6 +866,21 @@ int main(int argc, char *const argv[]) {
     if (unlink(argv[3]) != 0)
       _exit(45);
     sleep(5);
+    _exit(43);
+  }
+  /* Child halves of the fail-closed successor case (#102 review):
+   * --fc-exec-next <path> execs <path> --fc-linger straight away, while
+   * av.ko's work item for THIS exec is still parked by
+   * av_toctou_test_delay_ms; --fc-linger then waits to be killed by its
+   * own exec's no-verdict. 47: the second exec failed. 43: not killed. */
+  if (argc > 2 && !strcmp(argv[1], "--fc-exec-next")) {
+    char *const nargv[] = {argv[2], (char *)"--fc-linger", NULL};
+
+    execv(argv[2], nargv);
+    _exit(47);
+  }
+  if (argc > 1 && !strcmp(argv[1], "--fc-linger")) {
+    sleep(10);
     _exit(43);
   }
   if (argc > 1 && !strcmp(argv[1], "--linger")) {
@@ -2126,6 +2156,93 @@ int main(int argc, char *const argv[]) {
            TOCTOU_SWAP_ATTEMPTS);
   }
   outmsg("QEMU_TEST: TOCTOU regression check passed\n");
+
+  /* ---- fail-closed must not kill a process's NEXT image ----
+   *
+   * With /proc/kernel_av_daemon_policy at fail-closed, an exec that gets
+   * no verdict (here: no avd is running yet, so every request ends
+   * -ENOTCONN) is killed - asynchronously, from av.ko's work item. If the
+   * process has exec'd another image by then, that image is not the one
+   * the missing verdict was about, and killing it is not what the policy
+   * asked for (it gets its own work item and its own verdict). av.ko
+   * records self_exec_id at the exec hook and skips a fail-closed kill
+   * once the task has exec'd again since.
+   *
+   * The first image (/tmp/fc_first) execs the second (/tmp/fc_second)
+   * straight away while its own work item is parked for
+   * FC_SUCCESSOR_DELAY_MS. Its work must then log event=suppressed with
+   * superseded=exec and kill nothing; the second image's own work still
+   * kills it (fail-closed is unchanged for the image that ran). Before
+   * the fix, the first work item killed the second image, logged under
+   * /tmp/fc_first. */
+  {
+#define FC_SUCCESSOR_DELAY_MS 500
+    const char *first = "/tmp/fc_first", *second = "/tmp/fc_second";
+    char *log;
+    pid_t pid;
+    int code, sig;
+
+    copy_file("/init", first);
+    copy_file("/init", second);
+    write_proc_str("/proc/kernel_av_daemon_policy", "fail-closed\n");
+    write_param_int(TOCTOU_DELAY_PARAM, FC_SUCCESSOR_DELAY_MS);
+
+    pid = fork();
+    if (pid < 0)
+      die("fork fail-closed successor case");
+    if (pid == 0) {
+      char *const argv1[] = {(char *)first, (char *)"--fc-exec-next",
+                             (char *)second, NULL};
+
+      execv(first, argv1);
+      _exit(48);
+    }
+    if (!wait_for_exit(pid, 15000, &code, &sig)) {
+      kill(pid, SIGKILL);
+      waitpid(pid, NULL, 0);
+      sig = 0;
+      code = -1;
+    }
+    /* Both work items have run by the time the second one killed the
+     * process; give the log a moment anyway. */
+    usleep(200000);
+    write_param_int(TOCTOU_DELAY_PARAM, 0);
+    write_proc_str("/proc/kernel_av_daemon_policy", "fail-open\n");
+
+    log = read_kernel_log();
+    if (strstr(log, "event=detected action=kill type=fail-closed "
+                    "path=\"/tmp/fc_first\"")) {
+      outmsg("QEMU_TEST: FAIL: fail-closed killed the process for "
+             "/tmp/fc_first's missing verdict after it had already exec'd "
+             "/tmp/fc_second - the kill landed on the wrong image\n");
+      poweroff_now();
+      return 1;
+    }
+    if (!strstr(log, "event=suppressed action=none type=fail-closed "
+                     "path=\"/tmp/fc_first\"") ||
+        !strstr(log, "superseded=exec")) {
+      outmsg("QEMU_TEST: FAIL: no superseded=exec suppression logged for "
+             "/tmp/fc_first (exit code=%d sig=%d) - the first work item "
+             "did not see the second exec, or ran before it\n",
+             code, sig);
+      poweroff_now();
+      return 1;
+    }
+    if (sig != SIGKILL ||
+        !strstr(log, "event=detected action=kill type=fail-closed "
+                     "path=\"/tmp/fc_second\"")) {
+      outmsg("QEMU_TEST: FAIL: the second image was not killed by its own "
+             "fail-closed no-verdict (code=%d sig=%d) - fail-closed must "
+             "still apply to the image that actually ran\n",
+             code, sig);
+      poweroff_now();
+      return 1;
+    }
+    unlink(first);
+    unlink(second);
+    outmsg("QEMU_TEST: fail-closed successor-image check passed\n");
+#undef FC_SUCCESSOR_DELAY_MS
+  }
 
   /* ---- #48: the fanotify exec gate, end to end through avd itself ----
    *
