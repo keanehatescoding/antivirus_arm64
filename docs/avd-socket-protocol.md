@@ -338,6 +338,29 @@ it gets there.
     retired workers still hold the snapshot budget is kept and probed
     again for up to 30 s, not killed as faulty. Needs Linux 5.3+
     (`pidfd_open`).
+  - *Before you set `AVD_SCAN_PROCS_HARDEN=1`.* Hardening isolates the
+    parsers; it does not by itself block anything. A scan that gets no
+    worker in time ends with no verdict, where unhardened mode could still
+    have scanned the file in the daemon. What happens to that exec is
+    decided elsewhere: by default the kernel lets it run (`avctl policy
+    get` shows `fail-open`), and so does a fanotify gate without
+    `AVD_FANOTIFY_FAIL_CLOSED=1`. A replacement worker only covers later
+    requests; nothing goes back to scan what already ran. To act on
+    those execs, use `avctl policy set fail-closed`, which kills the
+    process (read the warnings about it in `netlink-protocol.md`), the
+    fail-closed gate, which denies the exec, or both. The kernel
+    policy needs an `av.ko` that sends file identity: an older one is
+    answered `CLEAN` when there is no verdict, whatever the policy says.
+    With the fail-closed gate, also plan for losing the supervisor:
+    - *Have a way in first.* Every gated exec is denied until avd is
+      restarted, so a new login may be impossible, `ssh` included. Keep a
+      root shell open that you can reach, or another control that needs no
+      new exec from a marked mount, and check it before enabling the gate.
+    - *The restart itself is a gap.* Once avd exits, pending execs are
+      allowed and the mounts are unmarked until the new daemon has waited
+      out `RestartSec` (5 s in the shipped unit), started its workers and
+      marked them again. Execs in that window are not gated. If that is not
+      acceptable, stop the workload or isolate the host before restarting.
   - *A scan with no verdict* (worker crashed, replied malformed data,
     missed the request's deadline, or no worker was free in time - or, with `AVD_SCAN_PROCS_HARDEN=1`, none was alive) is never reported as clean. The kernel gets
     `AV_VERDICT_UNAVAILABLE`, so its fail-open/fail-closed daemon policy

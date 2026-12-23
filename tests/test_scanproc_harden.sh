@@ -338,6 +338,30 @@ static void *bg_scan_main(void *arg) {
   return NULL;
 }
 
+/* Wait until `gate` exec-gate scans and `plain` ordinary ones are queued in
+ * scanproc_checkout(). A fixed sleep could end before they get there, and a
+ * scan that arrives after the pool has emptied (or the supervisor has died)
+ * never queues, so the checks on releasing a queued one would pass without
+ * testing it. */
+static int wait_queued(int gate, int plain, int secs) {
+  for (int t = 0; t < secs * 100; t++) {
+    int g = 0, p = 0;
+
+    pthread_mutex_lock(&scanproc_lock);
+    for (struct scanproc_waiter *w = scanproc_wait_head; w; w = w->next) {
+      if (w->no_respawn)
+        g++;
+      else
+        p++;
+    }
+    pthread_mutex_unlock(&scanproc_lock);
+    if (g == gate && p == plain)
+      return 1;
+    usleep(10000);
+  }
+  return 0;
+}
+
 static int is_plain(int argc, char **argv) {
   return argc > 10 && !strcmp(argv[10], "plain");
 }
@@ -547,7 +571,7 @@ int main(int argc, char **argv) {
     pthread_t th;
     struct bg_scan bg = {.path = argv[9]};
 
-    double t_stop;
+    double t_spawn;
     int q1 = -1, q2 = -1;
     pthread_t th_gate, th_plain;
     struct bg_scan bg_gate = {.path = argv[9], .gate = true};
@@ -561,7 +585,6 @@ int main(int argc, char **argv) {
      * to its deadline while the gate scan is released at once. */
     avd_scan_timeout_secs = 3;
     kill(scanproc_sup_pid, SIGSTOP);
-    t_stop = now_s();
     pthread_mutex_lock(&scanproc_lock);
     for (int i = 0; i < scanproc_n; i++)
       if (scanprocs[i].alive)
@@ -571,7 +594,8 @@ int main(int argc, char **argv) {
     if (pthread_create(&th_gate, NULL, bg_scan_main, &bg_gate) != 0 ||
         pthread_create(&th_plain, NULL, bg_scan_main, &bg_plain) != 0)
       return 1;
-    usleep(300000); /* let both queue */
+    bad += check("a gate scan and an ordinary one queue for a busy pool",
+                 wait_queued(1, 1, 2));
     t0 = now_s();
     for (int i = 0; i < scanproc_n; i++)
       if (scanprocs[i].alive)
@@ -587,9 +611,16 @@ int main(int argc, char **argv) {
                  bg_gate.t1 - t0 < 1.0);
     bad += check("ordinary scan queued with it still waits to its deadline",
                  bg_plain.r.unavailable && bg_plain.t1 - bg_plain.t0 >= 2.5);
-    /* One SPAWN request is now waiting at the stopped supervisor. */
-    if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q1) != 0)
-      q1 = -1;
+    /* One SPAWN request is now waiting at the stopped supervisor. Time the
+     * retry check below from here, once the request is known to be sent. */
+    for (int t = 0; t < 100; t++) {
+      if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q1) != 0)
+        q1 = -1;
+      if (q1 != 0)
+        break;
+      usleep(50000);
+    }
+    t_spawn = now_s();
 
     avd_scan_timeout_secs = 2;
     t0 = now_s();
@@ -618,7 +649,7 @@ int main(int argc, char **argv) {
      * retried 1 s later. That retry must wait for the reply still owed
      * rather than queue a second SPAWN, which the supervisor would fork
      * on waking regardless of the rate limit. */
-    while (now_s() - t_stop < 13.0)
+    while (now_s() - t_spawn < 13.0)
       usleep(100000);
     if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q2) != 0)
       q2 = -1;
@@ -641,7 +672,8 @@ int main(int argc, char **argv) {
     bg.t0 = now_s();
     if (pthread_create(&th, NULL, bg_scan_main, &bg) != 0)
       return 1;
-    usleep(500000); /* let it queue */
+    bad += check("a scan queues on the empty pool while the supervisor lives",
+                 wait_queued(0, 1, 4));
     kill(scanproc_sup_pid, SIGKILL);
     pthread_join(th, NULL);
     bad += check("supervisor lost: a queued scan reports no verdict",
