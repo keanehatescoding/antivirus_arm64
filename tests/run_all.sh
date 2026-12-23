@@ -92,8 +92,8 @@ echo "### test_quarantine_meta_overlong.sh (sidecar field-injection / truncation
 
 echo
 echo "### test_quarantine_restore_mode.sh (RESTORE keeps set-uid: owner first, then mode) ###"
-# Pure userspace: extracts restore_owner_and_mode() from avd.c and checks
-# a restored set-uid/set-gid file keeps its bits.
+# Pure userspace: extracts avd.c's restore functions and checks a restored
+# set-uid/set-gid file keeps its bits, but only once out of quarantine.
 "$REPO_ROOT/tests/test_quarantine_restore_mode.sh" || FAIL=1
 
 echo

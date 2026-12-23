@@ -480,6 +480,14 @@ static size_t verdict_history_next;
 static uint64_t verdict_history_next_id = 1;
 static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Serialises the two operations that change a quarantined inode's mode:
+ * quarantine_file() (scan workers), and cmd_quarantine_restore() (control
+ * threads) from its rename to its fchmod(). Without it, a scan that opens
+ * the file as restore publishes it could lock it down again only for the
+ * restore's late fchmod() to undo that, or could record the interim mode
+ * 0000 as the file's original one. */
+static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* Durable quarantine sidecar - see write_quarantine_meta()'s comment on
  * quarantine_file() for why this exists and read_quarantine_meta() for
  * the parse side. */
@@ -2005,6 +2013,7 @@ static int unlink_original_pinned(const char *path, const struct stat *want) {
  */
 static void quarantine_file(int fd, const char *path, const char *rule_name,
                             const char *sha256_hex) {
+  /* The caller holds quarantine_lock. */
   /* `name` is the entry created through the pinned quarantine dirfd
    * (linkat/copy/chmod/cleanup AND the "<name>.meta" sidecar all go
    * through it - #64 item 1, so the validated directory and the used
@@ -3906,8 +3915,11 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
     scan_malicious++;
   pthread_mutex_unlock(&scan_metrics_lock);
 
-  if (out->verdict == AV_VERDICT_MALICIOUS)
+  if (out->verdict == AV_VERDICT_MALICIOUS) {
+    pthread_mutex_lock(&quarantine_lock);
     quarantine_file(fd, path, out->rule_name, out->sha256_hex);
+    pthread_mutex_unlock(&quarantine_lock);
+  }
 
   /* No verdict was produced, so there is nothing to record: history
    * would otherwise show CLEAN for a file nobody examined. */
@@ -5291,11 +5303,12 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
   write_all(fd, "END\n", 4);
 }
 
-/* Gives the quarantined file (open as `qfd`) its original owner, then
- * its original mode - in that order. The kernel strips set-uid on every
- * chown of a regular file, whatever the caller holds (chown_common() sets
- * ATTR_KILL_SUID unconditionally), and set-gid too when group-execute is
- * set; mode-then-owner restored a set-uid binary without its set-uid bit.
+/* Gives a file restore has just moved out of quarantine (open as `qfd`)
+ * its original owner, then its original mode - in that order. The kernel
+ * strips set-uid on every chown of a regular file, whatever the caller
+ * holds (chown_common() sets ATTR_KILL_SUID unconditionally), and set-gid
+ * too when group-execute is set; mode-then-owner restored a set-uid binary
+ * without its set-uid bit.
  *
  * Both act on the already-open fd, NOT chown()/chmod() of
  * meta->original_path after rename() - a path-based call done AFTER the
@@ -5304,7 +5317,7 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
  * the rename() succeeding and the call, and chown() follows symlinks -
  * letting that attacker redirect a root-run chown() to an arbitrary
  * target of their choosing. The fd always names the exact inode opened
- * earlier, before the file is reachable at original_path at all.
+ * earlier, whatever original_path has become.
  *
  * A failed fchown() is not fatal: the file keeps whatever owner it has -
  * root, when the quarantine had to copy rather than link it. Its
@@ -5313,17 +5326,34 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
  * fails. `dest` is for the log line. */
 static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
                                   const char *dest) {
-  mode_t mode = meta->original_mode;
+  mode_t mode = meta->original_mode & 07777;
+  struct stat st;
 
   if (fchown(qfd, meta->original_uid, meta->original_gid) != 0) {
     fprintf(stderr,
             "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
-            "will be restored under its current owner, without "
+            "is restored under its current owner, without "
             "set-uid/set-gid)\n",
             dest, strerror(errno));
     mode &= ~(mode_t)(S_ISUID | S_ISGID);
   }
-  return fchmod(qfd, mode) == 0 ? 0 : -1;
+  if (fchmod(qfd, mode) != 0)
+    return -1;
+  /* fchmod() reports success but clears set-gid by itself when avd is not
+   * in the file's group and lacks CAP_FSETID. Say so rather than restore
+   * it silently changed. */
+  if (fstat(qfd, &st) == 0 && (st.st_mode & 07777) != mode) {
+    /* Escaped for the log only: the name may hold CR/LF. */
+    char esc_orig[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
+
+    if (wire_escape(meta->original_path, esc_orig, sizeof(esc_orig)) != 0)
+      snprintf(esc_orig, sizeof(esc_orig), "?");
+    fprintf(stderr,
+            "avd: quarantine restore: \"%s\" restored with mode %04o, not "
+            "%04o (set-gid for a group avd is not in needs CAP_FSETID)\n",
+            esc_orig, (unsigned)(st.st_mode & 07777), (unsigned)mode);
+  }
+  return 0;
 }
 
 static void cmd_quarantine_restore(int fd, const char *id) {
@@ -5367,12 +5397,10 @@ static void cmd_quarantine_restore(int fd, const char *id) {
     return;
   }
 
-  /* Opened once, here, by path only this one time - every step below
-   * that can act through this fd instead (fchmod/fchown, not
-   * chmod/chown by path) does, precisely so that once meta.original_path
-   * becomes reachable (the rename() below), the file already has its
-   * final mode/owner and there is no later path-based operation left
-   * for anything to race against it. */
+  /* Opened once, here, by path only this one time. Owner and mode are
+   * applied through this fd (fchown/fchmod, not chown/chmod by path), so
+   * once meta.original_path becomes reachable (the rename() below) there
+   * is no path-based operation left for anything to race. */
   {
     /* O_NOFOLLOW: dest must be the regular quarantine file this daemon
      * created, never a symlink planted at a predicted id. The fstat() +
@@ -5400,29 +5428,70 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       return;
     }
 
-    if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
+    /* RENAME_NOREPLACE: close the lstat()-then-rename() TOCTOU window
+     * above. The lstat() check is only advisory - something can occupy
+     * meta.original_path between it and here - and a plain rename()
+     * would silently clobber that occupant. renameat2() with
+     * RENAME_NOREPLACE makes the kernel refuse (EEXIST) instead, so a
+     * concurrent creation can never be overwritten. On failure the file
+     * stays at dest (quarantine), its mode untouched, with the entry and
+     * its sidecar in place for manual recovery.
+     *
+     * quarantine_lock is held from here until the mode is set. */
+    pthread_mutex_lock(&quarantine_lock);
+    if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
+                  RENAME_NOREPLACE) != 0) {
+      int saved_errno = errno;
+      pthread_mutex_unlock(&quarantine_lock);
       close(qfd);
-      send_err(fd, "chmod failed");
+      if (saved_errno == EEXIST)
+        send_err(fd, "original path is occupied - move or remove it first");
+      else
+        send_err(fd, "rename failed (different filesystem? check "
+                    "/var/lib/av-quarantine manually)");
       return;
     }
 
-    if (rename(dest, meta.original_path) != 0) {
-      /* Leave it chmod'd/chown'd back to original but still under
-       * quarantine_dir rather than deleting the .meta - the operator
-       * can still recover it manually (e.g. the two directories are
-       * on different filesystems), and losing the recovery record
-       * here would be strictly worse than a restore that has to be
-       * retried. */
+    /* Only now, with the move committed: quarantine may have hard-linked
+     * the original, so another link to this inode can still exist, and
+     * applying the mode earlier would make the file usable through it
+     * while it is still quarantined - for good, if avd died or the rename
+     * failed. Dying here instead leaves it at mode 0000.
+     *
+     * On the open fd, NOT chown()/chmod() of meta.original_path: anything
+     * with write access to its parent directory could swap in a symlink
+     * after the rename, and those would follow it to a target of the
+     * attacker's choosing. The fd always means the inode opened above. */
+    if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
+      int saved_errno = errno;
+      pthread_mutex_unlock(&quarantine_lock);
+      /* The sidecar stays: it is the record of the intended owner and
+       * mode for whoever finishes this by hand. */
+      fprintf(stderr,
+              "avd: quarantine restore: \"%s\" was moved back, but setting "
+              "its mode %04o failed: %s (metadata kept next to that path)\n",
+              dest, (unsigned)(meta.original_mode & 07777),
+              strerror(saved_errno));
       close(qfd);
-      send_err(fd, "rename failed (different filesystem? check "
-                  "/var/lib/av-quarantine manually)");
+      send_err(fd, "file was moved back to its original path, but setting "
+                   "its mode failed - set it manually");
       return;
     }
+    pthread_mutex_unlock(&quarantine_lock);
     close(qfd);
   }
 
   unlink(meta_path);
-  printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, meta.original_path);
+  {
+    /* Log-only escaping: original_path may hold CR/LF (legal in a
+     * Linux filename), which would render as forged extra lines in a
+     * line-oriented collector. The restore destination above used the
+     * raw path; only what is printed is escaped. */
+    char esc_orig[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
+    if (wire_escape(meta.original_path, esc_orig, sizeof(esc_orig)) != 0)
+      snprintf(esc_orig, sizeof(esc_orig), "?");
+    printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, esc_orig);
+  }
   write_all(fd, "OK\n", 3);
 }
 
