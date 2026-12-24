@@ -95,11 +95,13 @@ extract_c_func() { # $1 = file, $2 = function name
 # supposed to do the thing had been deleted.
 #
 # Comment delimiters inside a string or character literal are text: a
-# message containing "/*" must not hide the code after it.
+# message containing "/*" must not hide the code after it. Lines continued
+# with a backslash are joined first, as the compiler does.
 strip_c_comments() {
     awk '
+    /\\$/ { held = held substr($0, 1, length($0) - 1); next }
     {
-        line = $0; out = ""
+        line = held $0; out = ""; held = ""
         while (length(line) > 0) {
             if (in_c) {
                 idx = index(line, "*/")
@@ -118,11 +120,13 @@ strip_c_comments() {
         print out
     }'
 }
-# Blank out string literals (keeping the quotes) so text inside them can
-# not pass for code: brace counting and assignment matching read this.
-strip_c_strings() {
-    sed -E 's/"([^"\\]|\\.)*"/""/g'
-}
+# awk function: s with its string and character literals blanked to "", so
+# text inside them ("}", \047}\047) can not pass for code. Brace counting
+# and assignment matching read this.
+AWK_CODE='function code(s) {
+    gsub(/"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047/, "\"\"", s); return s
+}'
+strip_c_strings() { awk "$AWK_CODE"' { print code($0) }'; }
 # One line per real "->incomplete = true;" / ".incomplete = true;" in a
 # comment-stripped C body on stdin (string literals do not count), giving
 # the site's identity: the statement or condition just before it, " => ",
@@ -130,8 +134,7 @@ strip_c_strings() {
 # shows. Whitespace is collapsed. Two assignments on one line print it
 # twice.
 incomplete_sites() {
-    awk '
-    function code(s) { gsub(/"([^"\\]|\\.)*"/, "\"\"", s); return s }
+    awk "$AWK_CODE"'
     function trim(s) { gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
     { raw[NR] = $0 }
     END {
@@ -158,9 +161,8 @@ incomplete_sites() {
 # string $1, from that line to just before the brace that closes it.
 # Empty when no line matches.
 c_rest_of_block() {
-    CRB_PAT="$1" awk '
+    CRB_PAT="$1" awk "$AWK_CODE"'
     BEGIN { pat = ENVIRON["CRB_PAT"] }
-    function code(s) { gsub(/"([^"\\]|\\.)*"/, "\"\"", s); return s }
     !on && index($0, pat) { on = 1; d = 0 }
     on {
         s = code($0)
@@ -175,8 +177,7 @@ c_rest_of_block() {
 # Brace depth before each line ("depth<TAB>line"), string literals
 # blanked; the function's own opening brace takes its body to depth 1.
 c_depths() {
-    awk '
-    function code(s) { gsub(/"([^"\\]|\\.)*"/, "\"\"", s); return s }
+    awk "$AWK_CODE"'
     {
         printf "%d\t%s\n", d, $0
         s = code($0)
@@ -192,13 +193,14 @@ section "comment stripper"
 STRIP_IN="$(cat <<'EOF'
 a("/* not // a \" comment"); /* gone */ b('"'); // gone "too"
 c('\''); /* gone "
-still gone */ d("*/");
+still gone */ d("*/"); e("one \
+/* two"); f();
 EOF
 )"
 STRIP_WANT="$(cat <<'EOF'
 a("/* not // a \" comment");  b('"');
 c('\'');
- d("*/");
+ d("*/"); e("one /* two"); f();
 EOF
 )"
 if [ "$(strip_c_comments <<<"$STRIP_IN" | sed 's/ *$//')" = "$STRIP_WANT" ]; then
@@ -206,6 +208,22 @@ if [ "$(strip_c_comments <<<"$STRIP_IN" | sed 's/ *$//')" = "$STRIP_WANT" ]; the
 else
     fail "strip_c_comments() mangles code or keeps comments - the checks below cannot be trusted"
     strip_c_comments <<<"$STRIP_IN" | sed 's/^/      /'
+fi
+
+# Braces and assignments in literals are not code, and must not end a block.
+BLOCK_IN="$(cat <<'EOF'
+if (x) {
+start('}', "}", '"', '\'');
+r->incomplete = true; g("r->incomplete = true;");
+}
+EOF
+)"
+if [ "$(c_rest_of_block start <<<"$BLOCK_IN" | incomplete_sites | wc -l)" -eq 1 ] \
+    && [ "$(c_depths <<<"$BLOCK_IN" | cut -f1 | tr -d '\n')" = "0111" ] \
+    && [ "$(strip_c_strings <<<"$BLOCK_IN" | sed -n 2p)" = 'start("", "", "", "");' ]; then
+    pass "block and assignment matching ignores string and character literals"
+else
+    fail "block and assignment matching reads literals as code - the checks below cannot be trusted"
 fi
 
 # --- part 1: the invariant that is the entire point of the redesign ---
