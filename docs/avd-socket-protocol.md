@@ -310,7 +310,12 @@ it gets there.
     daemon never has more than one spawn request outstanding: if the
     supervisor is slow to answer, the next attempt waits for that reply
     instead of asking again, so a stalled supervisor cannot build up a
-    backlog of requests that it then forks all at once. In
+    backlog of requests that it then forks all at once. In hardened mode,
+    a supervisor that has left its request unanswered for three waits in
+    a row (10 s each, so about half a minute) is killed once no worker is
+    left, and what follows is the same as if it had died (below). While
+    any worker is still alive it is left alone, since that worker still
+    gives verdicts and would die with it. In
     hardened mode a replacement must report ready and pass the same probe
     scan as the originals before it takes requests. Replacements start
     from the rules and corpora loaded at daemon start, as the original

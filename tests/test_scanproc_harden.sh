@@ -377,6 +377,80 @@ static int is_gate(int argc, char **argv) {
   return argc > 10 && !strcmp(argv[10], "gate");
 }
 
+static int is_stall(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "stall");
+}
+
+static int is_gatestall(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "gatestall");
+}
+
+/* A supervisor that is alive but never answers (stopped here) must not
+ * leave a hardened daemon without workers for good: with none left it is
+ * killed and handled as lost. `gate`: under a fail-closed exec gate that
+ * flags the loss without stopping avd. Otherwise one worker is kept at
+ * first, and the supervisor must be left alone while it lives. */
+static int stall_main(char **argv, bool gate) {
+  struct scan_result r;
+  double t0;
+  int bad = 0;
+
+  avd_scan_procs_harden = 1;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  signal(SIGTERM, on_term);
+  scanproc_exit_on_sup_lost = true;
+  scanproc_sup_loss_hold = gate;
+  bad += check("stall: scanproc_init() succeeds with hardening on",
+               scanproc_init(2) == 0);
+  if (bad || !scanprocs)
+    return 1;
+  bad += check("stall: self-test and respawn thread start",
+               scanproc_selftest() == 0 && scanproc_respawn_start() == 0);
+  kill(scanproc_sup_pid, SIGSTOP);
+  t0 = now_s();
+  kill(scanprocs[0].pid, SIGKILL);
+  if (gate) {
+    kill(scanprocs[1].pid, SIGKILL);
+    bad += check("gate stall: pool drains", wait_alive(0, 10));
+    while (now_s() - t0 < 15.0)
+      usleep(100000);
+    bad += check("gate stall: one unanswered wait does not lose the supervisor",
+                 scanproc_sup_lost == 0);
+  } else {
+    /* Four waits of 10 s with 1 s between them. */
+    while (now_s() - t0 < 45.0)
+      usleep(100000);
+    scan(argv[9], &r);
+    bad += check("stall: supervisor left alone while a worker still scans",
+                 scanproc_sup_lost == 0 && got_term == 0 && alive_now() == 1 &&
+                     r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+    kill(scanprocs[1].pid, SIGKILL);
+    bad += check("stall: pool drains", wait_alive(0, 20));
+  }
+  for (int waited = 0; !scanproc_sup_lost && waited < 300; waited++)
+    usleep(100000);
+  if (gate) {
+    usleep(1500000); /* give a wrong stop time to arrive */
+    bad += check("gate stall: loss is flagged but avd is not stopped",
+                 scanproc_sup_lost == 1 && got_term == 0);
+  } else {
+    for (int waited = 0; !got_term && waited < 20; waited++)
+      usleep(100000);
+    bad += check("stall: unresponsive supervisor stops avd for a restart",
+                 scanproc_sup_lost == 1 && got_term == 1);
+  }
+  t0 = now_s();
+  scan(argv[9], &r);
+  bad += check("stall: a new scan reports no verdict without queueing",
+               r.unavailable && r.verdict != AV_VERDICT_MALICIOUS &&
+                   now_s() - t0 < 0.5);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
 /* Hardened pool while a fail-closed fanotify exec gate runs (main() sets
  * scanproc_sup_loss_hold for it). Stopping avd would release the gate's
  * pending exec events as allowed and leave the mounts ungated until the
@@ -470,6 +544,8 @@ int main(int argc, char **argv) {
     return plain_main(argv);
   if (is_gate(argc, argv))
     return gate_main(argv);
+  if (is_stall(argc, argv) || is_gatestall(argc, argv))
+    return stall_main(argv, is_gatestall(argc, argv));
   avd_scan_procs_harden = 1;
   if (load_rules(argv[1]) != 0)
     return 2;
@@ -755,6 +831,16 @@ if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 y
 fi
 
 if [ "$WORKERS_BUILT" -eq 1 ]; then
+    # These two mostly wait (about a minute), so run them beside the rest.
+    STALL_PIDS=()
+    for mode in stall gatestall; do
+        "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+            "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+            "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+            "$BUILD_DIR/nosec_elf.bin" "$mode" \
+            >"$BUILD_DIR/$mode.out" 2>"$BUILD_DIR/$mode.err" &
+        STALL_PIDS+=("$!")
+    done
     "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
         "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
         "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
@@ -788,6 +874,21 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
             FAIL:*) fail "${line#FAIL: }" ;;
         esac
     done <"$BUILD_DIR/gate.out"
+    for mode in stall gatestall; do
+        STALL_RC=0
+        wait "${STALL_PIDS[0]}" || STALL_RC=$?
+        STALL_PIDS=("${STALL_PIDS[@]:1}")
+        while IFS= read -r line; do
+            case "$line" in
+                PASS:*) pass "${line#PASS: }" ;;
+                FAIL:*) fail "${line#FAIL: }" ;;
+            esac
+        done <"$BUILD_DIR/$mode.out"
+        if [ "$STALL_RC" -ne 0 ]; then
+            fail "unresponsive-supervisor harness ($mode) exited with status $STALL_RC"
+            tail -8 "$BUILD_DIR/$mode.err"
+        fi
+    done
     if [ "$GATE_RC" -ne 0 ]; then
         fail "fail-closed gate harness exited with status $GATE_RC"
         tail -8 "$BUILD_DIR/gate.err"

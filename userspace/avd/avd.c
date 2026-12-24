@@ -2974,6 +2974,15 @@ static uint32_t scanproc_sup_seq; /* last SPAWN request number; one thread */
  * So while one is outstanding the next scanproc_spawn() waits for that
  * reply instead of asking again. Same single thread as scanproc_sup_seq. */
 static uint32_t scanproc_sup_outstanding;
+/* A supervisor that is alive but never answers leaves a hardened pool as
+ * dead as one that exited, without the hang-up that reports it. After this
+ * many full waits (SCANPROC_READY_TIMEOUT_MS each) in a row without a reply,
+ * and with no worker left, it is killed, which turns the stall into the
+ * ordinary supervisor-loss case: see scanproc_check_sup_stall_locked().
+ * Waits are counted, not elapsed time, so avd being frozen or stopped along
+ * with the supervisor adds at most one. */
+#define SCANPROC_SUP_STALL_WAITS 3
+static int scanproc_sup_unanswered; /* same single thread as the above */
 
 /* A caller waiting for a worker. Waiters form a FIFO and a returning
  * worker is handed straight to the head of it. A plain condvar would
@@ -3509,6 +3518,7 @@ static int scanproc_spawn(struct scanproc *out, bool hardened) {
       if (left <= 0) {
         fprintf(stderr,
                 "avd: scan supervisor did not answer a spawn request\n");
+        scanproc_sup_unanswered++;
         return -1;
       }
       if (scanproc_sup_aborted())
@@ -3569,6 +3579,7 @@ static int scanproc_spawn(struct scanproc *out, bool hardened) {
   /* Whatever came back (our reply, garbage, or EOF from a dead
    * supervisor), the request is no longer owed an answer. */
   scanproc_sup_outstanding = 0;
+  scanproc_sup_unanswered = 0;
   if (n != (ssize_t)sizeof(m) || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
       m.magic != SCANPROC_SUP_MAGIC || m.kind != SCANPROC_SUP_SPAWNED ||
       m.err != 0 || m.pid <= 0 || !got) {
@@ -3660,6 +3671,7 @@ static int scanproc_init(int want) {
   __atomic_store_n(&scanproc_sup_abort, false, __ATOMIC_RELEASE);
   scanproc_sup_gone = false;
   scanproc_sup_outstanding = 0;
+  scanproc_sup_unanswered = 0;
   __atomic_store_n(&scanproc_sup_lost, 0, __ATOMIC_SEQ_CST);
   if (want <= 0) {
     /* Hardening applies to the worker pool: with no pool every scan would
@@ -4619,6 +4631,35 @@ static int scanproc_probe_waiting(struct scanproc *sp, const char *label,
   return -1;
 }
 
+/* Kill a supervisor that has stopped answering, so that the hang-up it
+ * leaves is handled like any other supervisor loss. Called by the respawn
+ * thread with scanproc_lock held. Hardened mode only: unhardened, an empty
+ * pool already falls back to in-process scans, and a late reply can still
+ * refill it. Only with no worker alive, because the workers die with their
+ * supervisor and the ones that are left still give verdicts. */
+static void scanproc_check_sup_stall_locked(void) {
+  struct pollfd pf = {.fd = scanproc_sup_fd, .events = POLLIN};
+
+  if (!avd_scan_procs_harden || scanproc_sup_gone || scanproc_sup_pid <= 0 ||
+      scanproc_alive > 0 || scanproc_sup_unanswered < SCANPROC_SUP_STALL_WAITS)
+    return;
+  /* It answered (or hung up) after the last wait ended: not stalled. */
+  if (poll(&pf, 1, 0) != 0)
+    return;
+  fprintf(stderr,
+          "avd: scan supervisor pid %d left a spawn request unanswered %d "
+          "times in a row and no worker is left - killing it\n",
+          (int)scanproc_sup_pid, scanproc_sup_unanswered);
+  /* Our own child, reaped only by scanproc_sup_stop() after this thread has
+   * been joined, so the pid cannot have been reused. If it cannot die yet
+   * (uninterruptible sleep), the next failed wait tries again. */
+  scanproc_sup_unanswered = SCANPROC_SUP_STALL_WAITS - 1;
+  kill(scanproc_sup_pid, SIGKILL);
+  /* Its socket closes as it exits; give that a moment so the caller's
+   * hang-up check sees it now, not after another spawn attempt. */
+  (void)poll(&pf, 1, SCANPROC_SUP_SLICE_MS);
+}
+
 /* Notice a supervisor that has gone away. Called by the respawn thread, the
  * only user of scanproc_sup_fd while the pool runs, with scanproc_lock held.
  * The supervisor never closes its end on purpose while the daemon runs, so
@@ -4705,6 +4746,7 @@ static void *scanproc_respawn_main(void *arg) {
      * must not hide another worker that died. */
     if (scanproc_sweep_idle_locked())
       continue;
+    scanproc_check_sup_stall_locked();
     scanproc_check_sup_locked();
 
     for (int i = 0; i < scanproc_n && !scanproc_sup_gone; i++) {
