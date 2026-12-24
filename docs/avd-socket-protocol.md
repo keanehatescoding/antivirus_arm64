@@ -122,6 +122,9 @@ filesystem it can still finish after the client gave up waiting.
 If the reply is `ERR file was moved back to its original path, but setting its
 mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
 from the metadata file, which may have set-uid/set-gid bits that avd withheld.
+First check that the file at that path is the restored one (its directory may
+have been moved, as above) and that no newer quarantine entry is a hard link to
+it: setting the mode would unlock that entry too.
 
 After an `OK`, check the owner and mode in these cases:
 

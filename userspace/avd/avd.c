@@ -5477,10 +5477,11 @@ static void log_restore_outcome(int qfd, const struct quarantine_meta *meta,
     snprintf(esc_orig, sizeof(esc_orig), "?");
   if (out->chown_errno)
     fprintf(stderr,
-            "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
+            "avd: quarantine restore: fchown of \"%s\" to %u:%u failed: %s (file "
             "is restored under its current owner, without "
             "set-uid/set-gid)\n",
-            esc_dest, strerror(out->chown_errno));
+            esc_dest, (unsigned)meta->original_uid,
+            (unsigned)meta->original_gid, strerror(out->chown_errno));
   if (out->chmod_errno) {
     /* The mode to set by hand is this one, not the sidecar's, which may have
      * set-uid/set-gid bits that were withheld. */

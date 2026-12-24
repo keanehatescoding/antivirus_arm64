@@ -743,6 +743,9 @@ int main(int argc, char **argv) {
     check(strstr(buf, "(set it to 0755 by hand") != NULL,
           "after a failed chown and chmod the log gives the mode without "
           "set-uid");
+    snprintf(want, sizeof(want), "to %u:%u failed", (unsigned)me,
+             (unsigned)mygid);
+    check(strstr(buf, want) != NULL, "  and the owner that was not set");
   }
 
   printf("quarantine restore mode: %s\n", fails ? "FAILED" : "all passed");
