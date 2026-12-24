@@ -562,7 +562,7 @@ fi
 body="$(extract_c_func "$AVD" handle_scan_request | strip_c_comments)"
 if [ -z "$body" ]; then
     fail "handle_scan_request() not found in avd.c"
-elif grep -q 'incomplete' <<<"$body"; then
+elif grep -q 'incomplete' <<<"$(strip_c_strings <<<"$body")"; then
     fail "handle_scan_request() reads .incomplete - changes fail-open behaviour outside the gate"
 else
     pass "handle_scan_request() is unchanged by the incomplete flag (still fails open)"
@@ -671,6 +671,13 @@ if tab_floor_ok $'\tf();' && ! tab_floor_ok $'\tif (0)'; then
 else
     fail "the timeout check misreads tab-indented lines - the check below cannot be trusted"
 fi
+# Remaining time in ms (one subtraction in ns, then one division), less the
+# reply margin, rounded up to seconds. Whitespace collapsed.
+TIMEOUT_CALC='return avd_scan_timeout_secs; clock_gettime(CLOCK_MONOTONIC, &now); '
+TIMEOUT_CALC+='left_ms = (long)(((long long)scanproc_child_deadline.tv_sec * 1000000000LL + '
+TIMEOUT_CALC+='(long long)scanproc_child_deadline.tv_nsec - '
+TIMEOUT_CALC+='((long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec)) / 1000000LL); '
+TIMEOUT_CALC+='secs = (left_ms - AVD_SCANPROC_REPLY_MARGIN_MS + 999) / 1000; if (secs < 1)'
 timeout_clamp_ok() {
     # The in-process / no-deadline guard returns the tunable, and that is
     # the only return of it: an earlier one would skip the deadline
@@ -691,8 +698,12 @@ timeout_clamp_ok() {
         | tail -n1 | grep -qE '^[[:space:]]*secs = avd_scan_timeout_secs;[[:space:]]*$' || return 1
     # From the floor on, exactly those two writes, the floor's first: the
     # cap's own assignment must be the only write from the cap on.
-    [ "$(count_secs_writes <<<"$TIMEOUT_FLOOR")" -eq 2 ] || return 1
-    [ "$(count_secs_writes <<<"$TIMEOUT_CLAMP")" -eq 1 ] || return 1
+    [ "$(strip_c_strings <<<"$TIMEOUT_FLOOR" | count_secs_writes)" -eq 2 ] || return 1
+    [ "$(strip_c_strings <<<"$TIMEOUT_CLAMP" | count_secs_writes)" -eq 1 ] || return 1
+    # The floor and cap do not notice a wrong unit (/ 100 for / 1000), so
+    # the calculation has to be there as written, from the guard's return
+    # to the floor with nothing in between.
+    [[ "$(tr -s '[:space:]' ' ' <<<"$TIMEOUT_FN_BODY")" == *"$TIMEOUT_CALC"* ]] || return 1
     # The clamped value is what is returned.
     grep -qE 'return (\(int\))?secs;' <<<"$TIMEOUT_CLAMP"
 }
