@@ -4072,6 +4072,8 @@ static void scanproc_retire(struct scanproc *sp, const char *why,
 #define SCANPROC_RT_ABORTED (-4)  /* shutdown began (abortable callers only) */
 #define SCANPROC_RT_NOT_SENT (-3) /* local pre-send failure: the worker never
                                    * saw the request and is still healthy */
+#define SCANPROC_RT_GONE (-5)     /* the worker had already exited: it never
+                                   * saw the request, which can go to another */
 
 /* One request/reply exchange, bounded by the request's absolute
  * `deadline` (CLOCK_MONOTONIC): a worker that has not replied by then
@@ -4129,6 +4131,8 @@ static int scanproc_roundtrip(struct scanproc *sp, int fd,
   } while (n < 0 && errno == EINTR);
   if (n < 0 && (errno == ENOMEM || errno == ENOBUFS))
     return SCANPROC_RT_NOT_SENT; /* the kernel refused to queue it */
+  if (n < 0 && (errno == EPIPE || errno == ECONNRESET))
+    return SCANPROC_RT_GONE; /* nothing was delivered */
   if (n != (ssize_t)sizeof(*req))
     return SCANPROC_RT_BROKEN;
 
@@ -4302,6 +4306,7 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
     dl.tv_sec += avd_scan_timeout_secs;
   }
 
+again:
   *owner_uid_out = (uid_t)-1;
 
   rc = scanproc_checkout(&dl, &sp);
@@ -4366,6 +4371,16 @@ static void scan_dispatch(int fd, const char *path, const char *sha256_hex,
            sha256_hex ? sha256_hex : "");
 
   rc = scanproc_roundtrip(sp, fd, &req, &resp, &held, &dl, NULL, false);
+
+  if (rc == SCANPROC_RT_GONE) {
+    /* It exited while idle and the respawn thread's sweep has not seen it
+     * yet. No worker has touched this file, so start over with another
+     * one (or with what an empty pool means). Each pass retires a worker
+     * and `dl` still bounds the request, so this ends. */
+    scanproc_retire(sp, "exited while idle", held);
+    held = 0;
+    goto again;
+  }
 
   if (rc == SCANPROC_RT_OK && scanproc_resp_valid(&resp)) {
     if (held)

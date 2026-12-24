@@ -361,6 +361,15 @@ it gets there.
       out `RestartSec` (5 s in the shipped unit), started its workers and
       marked them again. Execs in that window are not gated. If that is not
       acceptable, stop the workload or isolate the host before restarting.
+    - *Check every mount afterwards.* avd starts as long as one
+      `AVD_FANOTIFY_MARK` entry could be marked, and does not retry the
+      others, so a mount that was missing during the restart stays ungated
+      while avd looks healthy. Before resuming the workload, make sure each
+      entry was mounted before avd started, has its own `watching mount`
+      line in this start's log, and has no `fanotify_mark(...) failed`
+      line. If one is missing, mount it and restart avd again. (An entry
+      whose directory exists but is not mounted yet is worse: it marks the
+      parent mount instead and logs success.)
   - *A scan with no verdict* (worker crashed, replied malformed data,
     missed the request's deadline, or no worker was free in time - or, with `AVD_SCAN_PROCS_HARDEN=1`, none was alive) is never reported as clean. The kernel gets
     `AV_VERDICT_UNAVAILABLE`, so its fail-open/fail-closed daemon policy

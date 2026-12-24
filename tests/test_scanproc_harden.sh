@@ -273,6 +273,13 @@ static int wait_alive(int want, int secs) {
   return alive_now() == want;
 }
 
+/* Kill an idle worker and wait for it to exit, leaving its slot as it is. */
+static int kill_idle(int i) {
+  struct pollfd pf = {.fd = scanprocs[i].pidfd, .events = POLLIN};
+
+  return kill(scanprocs[i].pid, SIGKILL) == 0 && poll(&pf, 1, 5000) == 1;
+}
+
 /* Wait until every slot holds a live worker that is none of `old`. */
 static int wait_replaced(const pid_t *old, int nold, int secs) {
   for (int t = 0; t < secs * 20; t++) {
@@ -421,9 +428,16 @@ static int plain_main(char **argv) {
   load_fuzzy_corpus(argv[2]);
   load_tlsh_corpus(argv[3]);
   bad += check("plain: scanproc_init() succeeds", scanproc_init(2) == 0);
-  bad += check("plain: respawn thread starts", scanproc_respawn_start() == 0);
-  if (!scanprocs)
+  if (bad || !scanprocs)
     return 1;
+  bad += check("plain: idle workers killed before the scan",
+               kill_idle(0) && kill_idle(1));
+  scan(argv[9], &r);
+  bad += check("plain: every worker exited while idle: scanned in-process",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable &&
+                   alive_now() == 0);
+  bad += check("plain: respawn thread starts", scanproc_respawn_start() == 0);
+  bad += check("plain: the lost workers are replaced", wait_alive(2, 15));
   {
     pid_t old = scanprocs[0].pid;
 
@@ -478,9 +492,17 @@ int main(int argc, char **argv) {
   if (bad)
     return 1;
   bad += check("self-test scan passes in every worker", scanproc_selftest() == 0);
+  /* The respawn thread is not running yet, so nothing sweeps this up: the
+   * scan itself must find the dead worker and move on to the live one. */
+  bad += check("idle worker killed before the scan", kill_idle(0));
+  scan(argv[9], &r);
+  bad += check("scan skips a worker that exited while idle",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.incomplete &&
+                   !r.unavailable && alive_now() == 1);
   bad += check("respawn thread starts", scanproc_respawn_start() == 0);
   if (!scanprocs)
     return 1;
+  bad += check("the worker lost before that is replaced", wait_alive(2, 15));
 
   for (int i = 0; i < scanproc_n; i++) {
     char v[128], what[96];
