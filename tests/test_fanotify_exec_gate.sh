@@ -354,36 +354,63 @@ else
     fail "fanexec_main() routes only $n_abort failure(s) through fanexec_abort() - expected >= 4"
 fi
 
-# The flag is only meaningful if perform_scan() actually raises it on
-# the paths that fail open. Checked against the real function body so
-# that deleting one of these branches shows up here rather than as a
+# The flag is only meaningful if the scan actually raises it on the
+# paths that fail open. Those live in scan_core(), which perform_scan()
+# reaches through scan_dispatch(): directly, or in a worker process that
+# sends the result back. Checked against the real function bodies so that
+# deleting one of these branches shows up here rather than as a
 # quietly-permissive gate.
-SCAN_BODY="$(awk '/^static void perform_scan\(/{in_body=1} in_body{print} in_body && /^}/{exit}' "$AVD" | strip_c_comments)"
+SCAN_BODY="$(extract_c_func "$AVD" scan_core | strip_c_comments)"
+PERFORM_BODY="$(extract_c_func "$AVD" perform_scan | strip_c_comments)"
+DISPATCH_BODY="$(extract_c_func "$AVD" scan_dispatch | strip_c_comments)"
+if [ -z "$SCAN_BODY" ]; then
+    fail "could not find scan_core() - the scan checks below have nothing to check"
+fi
+if grep -q 'scan_dispatch(fd,' <<<"$PERFORM_BODY" \
+    && grep -q 'scan_core(fd,' <<<"$DISPATCH_BODY"; then
+    pass "perform_scan() reaches scan_core() through scan_dispatch()"
+else
+    fail "perform_scan() no longer reaches scan_core() - the checks below pin the wrong function"
+fi
 n_incomplete="$(grep -c 'incomplete = true' <<<"$SCAN_BODY" || true)"
-if [ "$n_incomplete" -ge 6 ]; then
-    pass "perform_scan() flags its fail-open paths as incomplete ($n_incomplete sites)"
+if [ "$n_incomplete" -ge 13 ]; then
+    pass "scan_core() flags its fail-open paths as incomplete ($n_incomplete sites)"
 else
-    fail "perform_scan() flags only $n_incomplete fail-open path(s) - expected >= 6"
+    fail "scan_core() flags only $n_incomplete fail-open path(s) - expected >= 13"
 fi
-# The size gates are policy, not failure: YARA still scans an
-# over-cap file, and treating it as inconclusive would make
-# fail-closed deny every large binary on a marked mount.
-if grep -B3 'incomplete = true' <<<"$SCAN_BODY" | grep -qE 'size_ok|== -2'; then
-    fail "a size gate is flagged incomplete - fail-closed would deny large binaries"
+if grep -q 'resp\.incomplete = result\.incomplete' <(strip_c_comments <"$AVD") \
+    && grep -q 'out->incomplete = resp\.incomplete' <<<"$DISPATCH_BODY"; then
+    pass "the incomplete flag survives the trip back from a scan worker"
 else
-    pass "size gates are not treated as scan failures"
+    fail "a scan worker's incomplete flag is dropped - the gate would see a clean scan"
 fi
-# Every other caller must keep the old fail-open behaviour: the field
-# is additive, and reading it anywhere else would change verdicts on
-# the netlink and on-demand paths.
-for fn in handle_scan_request cmd_scan; do
-    body="$(extract_c_func "$AVD" "$fn" | strip_c_comments)"
-    if [ -n "$body" ] && grep -q 'incomplete' <<<"$body"; then
-        fail "$fn() reads .incomplete - changes fail-open behaviour outside the gate"
-    else
-        pass "$fn() is unchanged by the incomplete flag (still fails open)"
-    fi
-done
+# The SHA-256 and fuzzy/TLSH size gates are policy, not failure. (A file
+# over the YARA cap is different: it is flagged on purpose, because no
+# rule ever looked at it - see scan_core()'s YARA size gate.)
+if [ -z "$SCAN_BODY" ] \
+    || grep -B3 'incomplete = true' <<<"$SCAN_BODY" | grep -qE 'size_ok|== -2'; then
+    fail "a hash size gate is flagged incomplete - it is policy, not a scan failure"
+else
+    pass "hash size gates are not treated as scan failures"
+fi
+# The netlink path must keep the old fail-open behaviour: reading the
+# field there would change verdicts outside the gate.
+body="$(extract_c_func "$AVD" handle_scan_request | strip_c_comments)"
+if [ -z "$body" ] || grep -q 'incomplete' <<<"$body"; then
+    fail "handle_scan_request() is missing or reads .incomplete - changes fail-open behaviour outside the gate"
+else
+    pass "handle_scan_request() is unchanged by the incomplete flag (still fails open)"
+fi
+# The on-demand path only reports, it gates nothing, and it must not call
+# an unfinished scan CLEAN (docs/avd-socket-protocol.md). A detection
+# still wins over the flag. Whitespace is squeezed so that reformatting
+# the expression does not matter.
+body="$(extract_c_func "$AVD" cmd_scan | strip_c_comments | tr -s '[:space:]' ' ')"
+if grep -qF 'result.verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : result.incomplete ? "INCOMPLETE" : "CLEAN"' <<<"$body"; then
+    pass "cmd_scan() reports an unfinished scan as INCOMPLETE, never CLEAN"
+else
+    fail "cmd_scan() does not report MALICIOUS, then INCOMPLETE, then CLEAN"
+fi
 
 # The QEMU fail-closed case (issue #51) forces an incomplete scan by
 # running avd with a 1s YARA budget. That only works if the budget is
@@ -401,21 +428,22 @@ if grep -q 'parse_tunable_env("AVD_SCAN_TIMEOUT_SECS"' <<<"$TUNABLE_CALL" \
 else
     fail "AVD_SCAN_TIMEOUT_SECS is not wired with its default and bounds - the fail-closed QEMU case cannot set its budget"
 fi
-# Matched on the stable call tail, not the head: the #60 size-cap fix
-# (PR #67) migrated perform_scan() from
-# yr_rules_scan_fd(compiled_rules, fd, 0, ...) over the whole
-# descriptor to a bounded pread() snapshot via
-# yr_rules_scan_mem(compiled_rules, snap, total, 0, ...), keeping the
-# same (callback, ctx, timeout) tail. Matching the head re-staled this
-# check on a scan-plumbing change that kept the invariant; the tail
-# survives that shape of change. The tunable half is the point (the
-# fail-closed QEMU case sets a 1s budget): SCAN_TIMEOUT_SECS) must stay
-# absent so a hardcoded compiled-in default still fails here.
-if grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" | grep -q 'avd_scan_timeout_secs' \
-    && ! grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" | grep -q 'SCAN_TIMEOUT_SECS)'; then
-    pass "perform_scan() scans under the tunable budget, not the compiled-in default"
+# Matched on the stable call tail, not the head, so that a change in how
+# the file's bytes reach YARA does not stale this check. The timeout comes
+# from scan_yara_timeout_secs(): the tunable itself in the daemon, and in
+# a scan worker the time left to the request's deadline, capped at the
+# tunable. The tunable half is the point (the fail-closed QEMU case sets a
+# 1s budget), so the compiled-in SCAN_TIMEOUT_SECS must not appear in
+# either place.
+YARA_TAIL="$(grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" || true)"
+BUDGET_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments | tr -s '[:space:]' ' ')"
+if grep -q 'scan_yara_timeout_secs())' <<<"$YARA_TAIL" \
+    && grep -qF 'return avd_scan_timeout_secs;' <<<"$BUDGET_BODY" \
+    && grep -qF 'if (secs > avd_scan_timeout_secs) secs = avd_scan_timeout_secs;' <<<"$BUDGET_BODY" \
+    && ! grep -qw 'SCAN_TIMEOUT_SECS' <<<"$YARA_TAIL$BUDGET_BODY"; then
+    pass "scan_core() scans under the tunable budget, not the compiled-in default"
 else
-    fail "perform_scan() does not use avd_scan_timeout_secs as its YARA budget"
+    fail "scan_core() does not use avd_scan_timeout_secs as its YARA budget"
 fi
 # 0 would disable YARA's timeout entirely (verified: timeout=0 means no
 # limit), turning a typo into an unbounded scan holding a suspended
