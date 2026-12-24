@@ -15,7 +15,8 @@
 # And a hostile filename must not forge lines in the mode-mismatch warning.
 #
 # A concurrent scan must not quarantine the file between the rename and the
-# chmod, so quarantine_lock has to be held across both.
+# chmod, so the inode is held (quarantine_inode_lock()) across both. That
+# must not make other files wait: a slow quarantine would delay their verdicts.
 #
 # Builds the real functions from avd.c into a harness and runs it on files this
 # user owns. No root, no module, no VM.
@@ -31,10 +32,17 @@ cleanup() { rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
 
 : > "$BUILD_DIR/func.inc"
-for sym in 'struct quarantine_meta {' 'static int restore_owner_and_mode(' \
+for sym in 'struct quarantine_hold {' \
+           'static struct quarantine_hold *quarantine_holds;' \
+           'static pthread_mutex_t quarantine_holds_lock' \
+           'static pthread_cond_t quarantine_holds_cv' \
+           'static void quarantine_inode_lock(' \
+           'static void quarantine_inode_unlock(' \
+           'struct quarantine_meta {' 'static int restore_owner_and_mode(' \
            'static void cmd_quarantine_restore('; do
     case "$sym" in
-        'struct quarantine_meta {') end='^};' ;;
+        'struct '*' {') end='^};' ;;
+        *quarantine_holds*) end=';$' ;;
         *) end='^}' ;;
     esac
     awk -v pat="$sym" -v end="$end" \
@@ -49,9 +57,9 @@ done
 
 # The other half of the locking: the scan side quarantines under the lock.
 if ! grep -B1 -E '^ +quarantine_file\(fd, ' "$AVD" | \
-        grep -qF 'pthread_mutex_lock(&quarantine_lock);' || \
+        grep -qF 'quarantine_inode_lock(&hold, &qst);' || \
    [ "$(grep -cE '^ +quarantine_file\(' "$AVD")" -ne 1 ]; then
-    echo "FAIL: quarantine_file() must be called only under quarantine_lock"
+    echo "FAIL: quarantine_file() must be called only under quarantine_inode_lock()"
     exit 1
 fi
 
@@ -86,13 +94,7 @@ static int spy_unlink(const char *path) {
   meta_unlinked = n > 5 && strcmp(path + n - 5, ".meta") == 0;
   return 0;
 }
-static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool lock_held(void) {
-  if (pthread_mutex_trylock(&quarantine_lock) != 0)
-    return true;
-  pthread_mutex_unlock(&quarantine_lock);
-  return false;
-}
+static bool lock_held(const struct stat *st);
 static void send_err(int fd, const char *msg) {
   (void)fd;
   snprintf(reply, sizeof(reply), "ERR %s", msg);
@@ -112,7 +114,7 @@ static int spy_renameat2(int ofd, const char *from, int nfd, const char *to,
   struct stat st;
 
   mode_at_rename = stat(from, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
-  locked_at_rename = lock_held();
+  locked_at_rename = lock_held(&st);
   if (rename_errno) {
     errno = rename_errno;
     return -1;
@@ -123,7 +125,9 @@ static int spy_renameat2(int ofd, const char *from, int nfd, const char *to,
 static bool drop_setgid;
 static int fchmod_errno, fchown_errno;
 static int spy_fchmod(int fd, mode_t mode) {
-  locked_at_chmod = lock_held();
+  struct stat st;
+
+  locked_at_chmod = fstat(fd, &st) == 0 && lock_held(&st);
   if (fchmod_errno) {
     errno = fchmod_errno;
     return -1;
@@ -146,6 +150,38 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #undef fchmod
 #undef fchown
 #undef unlink
+
+static bool lock_held(const struct stat *st) {
+  bool held = false;
+
+  pthread_mutex_lock(&quarantine_holds_lock);
+  for (struct quarantine_hold *h = quarantine_holds; h; h = h->next)
+    if (h->dev == st->st_dev && h->ino == st->st_ino)
+      held = true;
+  pthread_mutex_unlock(&quarantine_holds_lock);
+  return held;
+}
+
+/* Takes and drops the hold on one inode from another thread. */
+struct locker {
+  struct stat st;
+  pthread_t tid;
+  bool got;
+};
+static void *locker_main(void *arg) {
+  struct locker *l = arg;
+  struct quarantine_hold hold;
+
+  quarantine_inode_lock(&hold, &l->st);
+  __atomic_store_n(&l->got, true, __ATOMIC_SEQ_CST);
+  quarantine_inode_unlock(&hold);
+  return NULL;
+}
+static bool got_within(struct locker *l, int ms) {
+  for (; ms > 0 && !__atomic_load_n(&l->got, __ATOMIC_SEQ_CST); ms -= 10)
+    usleep(10000);
+  return __atomic_load_n(&l->got, __ATOMIC_SEQ_CST);
+}
 
 static struct quarantine_meta cur_meta;
 static int read_quarantine_meta(const char *entry,
@@ -278,10 +314,36 @@ int main(int argc, char **argv) {
               strncmp(reply, fail ? "ERR" : "OK", 2) == 0,
           what);
     check(meta_unlinked == !fail, "  sidecar removed only on success");
-    check(locked_at_rename && (fail == 1 || locked_at_chmod) && !lock_held(),
-          "  quarantine_lock held from rename to chmod, then released");
+    check(locked_at_rename && (fail == 1 || locked_at_chmod) && !quarantine_holds,
+          "  inode held from rename to chmod, then released");
     if (fail && unlink(fail == 1 ? entry : cur_meta.original_path) != 0)
       return 2;
+  }
+
+  /* While one file is held, another file's quarantine goes ahead and the
+   * same file's waits. */
+  {
+    struct locker same = {0}, other = {0};
+    struct quarantine_hold hold;
+    int a = fresh(dir, "a"), b = fresh(dir, "b");
+    bool other_ok, same_waited;
+
+    if (fstat(a, &same.st) != 0 || fstat(b, &other.st) != 0)
+      return 2;
+    close(a);
+    close(b);
+    quarantine_inode_lock(&hold, &same.st);
+    if (pthread_create(&same.tid, NULL, locker_main, &same) != 0 ||
+        pthread_create(&other.tid, NULL, locker_main, &other) != 0)
+      return 2;
+    other_ok = got_within(&other, 5000);
+    same_waited = !got_within(&same, 300);
+    quarantine_inode_unlock(&hold);
+    check(other_ok, "another file is not held up by a quarantine in progress");
+    check(same_waited && got_within(&same, 5000),
+          "the same file waits, then goes ahead once released");
+    pthread_join(same.tid, NULL);
+    pthread_join(other.tid, NULL);
   }
 
   /* The mismatch warning is one line whatever the filename holds. */
