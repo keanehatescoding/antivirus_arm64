@@ -106,8 +106,8 @@ and avctl); the GUI mirrors the decode side in
 | `VERDICTS RECENT <n>` | any, filtered | up to `n` most-recent rows *the caller owns* (newest first): `id\ttimestamp\tpid\tpath\tsha256\tverdict(CLEAN/MALICIOUS)\trule_name\tscore\ton_demand(0/1)` (`path`/`rule_name` percent-escaped - decode after splitting) |
 | `QUARANTINE LIST` | any, filtered | one row per quarantined file *the caller owns*: `id\toriginal_path\ttimestamp\trule_name\tsha256` (`id`/`original_path`/`rule_name` percent-escaped - decode after splitting) |
 | `SCAN <absolute-path>` | **root** | 1 row: `verdict(CLEAN/MALICIOUS/INCOMPLETE)\trule_name\tscore\tsha256` (see "`SCAN` verdicts" below; `sha256` is empty when no hash was computed) |
-| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows |
-| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows |
+| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows; `ERR another restore or delete of this entry is in progress` while one is |
+| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows; refused like `RESTORE` while another is in progress |
 
 `<id>` is a quarantined file's basename with the `.quarantined` suffix
 stripped (exactly what `QUARANTINE LIST` returns in its first field) -

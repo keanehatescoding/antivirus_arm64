@@ -494,11 +494,15 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  * long wait falls on the restore, which has no deadline. Each holder is on
  * its caller's stack, linked in while it owns the inode;
  * quarantine_holds_lock only guards the list and is never held across file
- * I/O. */
+ * I/O.
+ *
+ * A scan whose fstat() failed passes st == NULL: it cannot tell which inode
+ * it has, so it and every restore exclude each other. */
 struct quarantine_hold {
   struct quarantine_hold *next;
   dev_t dev;
   ino_t ino;
+  bool any;     /* inode unknown: stands for all of them */
   bool restore; /* exclusive; scans share the inode with each other */
 };
 static struct quarantine_hold *quarantine_holds;
@@ -509,13 +513,15 @@ static void quarantine_inode_lock(struct quarantine_hold *h,
                                   const struct stat *st, bool restore) {
   struct quarantine_hold *o;
 
-  h->dev = st->st_dev;
-  h->ino = st->st_ino;
+  h->any = !st;
+  h->dev = st ? st->st_dev : 0;
+  h->ino = st ? st->st_ino : 0;
   h->restore = restore;
   pthread_mutex_lock(&quarantine_holds_lock);
   for (;;) {
     for (o = quarantine_holds; o; o = o->next)
-      if (o->dev == h->dev && o->ino == h->ino && (o->restore || restore))
+      if ((o->restore || restore) &&
+          (o->any || h->any || (o->dev == h->dev && o->ino == h->ino)))
         break;
     if (!o)
       break;
@@ -2234,27 +2240,15 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
 }
 
 /* A scan's quarantine step: quarantine_file() with fd's inode held, so it
- * cannot overlap a restore of the same file. If the inode cannot be
- * identified (a network or FUSE filesystem can fail fstat() on an open
- * fd), a restore of it could not be ruled out, so leave the file where it
- * is. The verdict still goes out either way. */
+ * cannot overlap a restore of the same file. A network or FUSE filesystem
+ * can fail fstat() on an open fd; the file is still quarantined then, with
+ * every restore held off instead of just its own. */
 static void quarantine_scanned(int fd, const char *path, const char *rule_name,
                                const char *sha256_hex) {
   struct quarantine_hold hold;
   struct stat st;
 
-  if (fstat(fd, &st) != 0) {
-    int saved_errno = errno;
-    /* Escaped for the log: the name may hold CR/LF. */
-    char esc_path[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
-
-    if (wire_escape(path, esc_path, sizeof(esc_path)) != 0)
-      snprintf(esc_path, sizeof(esc_path), "?");
-    fprintf(stderr, "avd: not quarantining \"%s\": fstat failed: %s\n",
-            esc_path, strerror(saved_errno));
-    return;
-  }
-  quarantine_inode_lock(&hold, &st, false);
+  quarantine_inode_lock(&hold, fstat(fd, &st) == 0 ? &st : NULL, false);
   quarantine_file(fd, path, rule_name, sha256_hex);
   quarantine_inode_unlock(&hold);
 }
@@ -5428,7 +5422,53 @@ static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
   return 0;
 }
 
-static void cmd_quarantine_restore(int fd, const char *id) {
+/* One RESTORE or DELETE at a time per quarantine id. Between a restore's
+ * rename and its fchmod() the entry looks like a leftover sidecar, which
+ * DELETE cleans up, but the restore still needs that record if the fchmod()
+ * fails. The second command is refused, not queued: a DELETE that waited
+ * would remove the record right after the failed restore reported it. */
+struct quarantine_claim {
+  struct quarantine_claim *next;
+  const char *id;
+};
+static struct quarantine_claim *quarantine_claims;
+static pthread_mutex_t quarantine_claims_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Runs `op` (NULL for success, else the error to send) with `id` claimed.
+ * The claim ends before the reply goes out, so a client that has its reply
+ * can send the next command for the same id. */
+static void quarantine_claimed(int fd, const char *id,
+                               const char *(*op)(const char *id)) {
+  struct quarantine_claim claim = {.id = id}, *c, **pp;
+  const char *err;
+
+  pthread_mutex_lock(&quarantine_claims_lock);
+  for (c = quarantine_claims; c && strcmp(c->id, id) != 0; c = c->next)
+    ;
+  if (!c) {
+    claim.next = quarantine_claims;
+    quarantine_claims = &claim;
+  }
+  pthread_mutex_unlock(&quarantine_claims_lock);
+  if (c) {
+    send_err(fd, "another restore or delete of this entry is in progress");
+    return;
+  }
+
+  err = op(id);
+
+  pthread_mutex_lock(&quarantine_claims_lock);
+  for (pp = &quarantine_claims; *pp != &claim; pp = &(*pp)->next)
+    ;
+  *pp = claim.next;
+  pthread_mutex_unlock(&quarantine_claims_lock);
+  if (err)
+    send_err(fd, err);
+  else
+    write_all(fd, "OK\n", 3);
+}
+
+static const char *quarantine_restore(const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
    * above), but gcc's -Wformat-truncation can't see that dynamic
@@ -5441,8 +5481,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
   struct quarantine_hold hold;
 
   if (!quarantine_id_valid(id)) {
-    send_err(fd, "invalid id");
-    return;
+    return "invalid id";
   }
 
   /* Fail closed on truncation: a silently-truncated dest would open,
@@ -5454,20 +5493,17 @@ static void cmd_quarantine_restore(int fd, const char *id) {
     int dn = snprintf(dest, sizeof(dest), "%s/%s.quarantined", quarantine_dir, id);
     int mn;
     if (dn < 0 || (size_t)dn >= sizeof(dest)) {
-      send_err(fd, "internal path error");
-      return;
+      return "internal path error";
     }
     mn = snprintf(meta_path, sizeof(meta_path), "%s.meta", dest);
     if (mn < 0 || (size_t)mn >= sizeof(meta_path)) {
-      send_err(fd, "internal path error");
-      return;
+      return "internal path error";
     }
   }
 
   if (read_quarantine_meta(meta_path, &meta) != 0) {
-    send_err(fd, "no metadata for this id (quarantined before this feature "
-                "existed, or corrupt) - cannot determine where to restore it");
-    return;
+    return "no metadata for this id (quarantined before this feature "
+           "existed, or corrupt) - cannot determine where to restore it";
   }
 
   /* Opened once, here, by path only this one time. Owner and mode are
@@ -5481,14 +5517,12 @@ static void cmd_quarantine_restore(int fd, const char *id) {
     int qfd = open(dest, O_RDONLY | O_NOFOLLOW);
 
     if (qfd < 0) {
-      send_err(fd, "quarantined file not found");
-      return;
+      return "quarantined file not found";
     }
 
     if (fstat(qfd, &qst) != 0 || !S_ISREG(qst.st_mode)) {
       close(qfd);
-      send_err(fd, "quarantined file is not a regular file - refusing to restore");
-      return;
+      return "quarantined file is not a regular file - refusing to restore";
     }
 
     /* No clobbering - if something already occupies the original path,
@@ -5497,8 +5531,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * turns out to matter in practice. */
     if (lstat(meta.original_path, &st) == 0) {
       close(qfd);
-      send_err(fd, "original path is occupied - move or remove it first");
-      return;
+      return "original path is occupied - move or remove it first";
     }
 
     /* RENAME_NOREPLACE: close the lstat()-then-rename() TOCTOU window
@@ -5518,11 +5551,9 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       quarantine_inode_unlock(&hold);
       close(qfd);
       if (saved_errno == EEXIST)
-        send_err(fd, "original path is occupied - move or remove it first");
-      else
-        send_err(fd, "rename failed (different filesystem? check "
-                    "/var/lib/av-quarantine manually)");
-      return;
+        return "original path is occupied - move or remove it first";
+      return "rename failed (different filesystem? check "
+             "/var/lib/av-quarantine manually)";
     }
 
     /* Only now, with the move committed: quarantine may have hard-linked
@@ -5546,9 +5577,8 @@ static void cmd_quarantine_restore(int fd, const char *id) {
               dest, (unsigned)(meta.original_mode & 07777),
               strerror(saved_errno));
       close(qfd);
-      send_err(fd, "file was moved back to its original path, but setting "
-                   "its mode failed - set it manually");
-      return;
+      return "file was moved back to its original path, but setting "
+             "its mode failed - set it manually";
     }
     quarantine_inode_unlock(&hold);
     close(qfd);
@@ -5565,39 +5595,43 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       snprintf(esc_orig, sizeof(esc_orig), "?");
     printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, esc_orig);
   }
-  write_all(fd, "OK\n", 3);
+  return NULL;
 }
 
-static void cmd_quarantine_delete(int fd, const char *id) {
-  char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8]; /* see cmd_quarantine_restore()'s comment */
+static const char *quarantine_delete(const char *id) {
+  char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8]; /* see quarantine_restore()'s comment */
 
   if (!quarantine_id_valid(id)) {
-    send_err(fd, "invalid id");
-    return;
+    return "invalid id";
   }
 
-  /* Same truncation-fail-closed reasoning as cmd_quarantine_restore(). */
+  /* Same truncation-fail-closed reasoning as quarantine_restore(). */
   {
     int dn = snprintf(dest, sizeof(dest), "%s/%s.quarantined", quarantine_dir, id);
     int mn;
     if (dn < 0 || (size_t)dn >= sizeof(dest)) {
-      send_err(fd, "internal path error");
-      return;
+      return "internal path error";
     }
     mn = snprintf(meta_path, sizeof(meta_path), "%s.meta", dest);
     if (mn < 0 || (size_t)mn >= sizeof(meta_path)) {
-      send_err(fd, "internal path error");
-      return;
+      return "internal path error";
     }
   }
 
   if (unlink(dest) != 0 && errno != ENOENT) {
-    send_err(fd, "delete failed");
-    return;
+    return "delete failed";
   }
   unlink(meta_path); /* best effort - dest is already gone either way */
   printf("avd: DELETED quarantined file \"%s\"\n", dest);
-  write_all(fd, "OK\n", 3);
+  return NULL;
+}
+
+static void cmd_quarantine_restore(int fd, const char *id) {
+  quarantine_claimed(fd, id, quarantine_restore);
+}
+
+static void cmd_quarantine_delete(int fd, const char *id) {
+  quarantine_claimed(fd, id, quarantine_delete);
 }
 
 /* Control-socket connection threads are detached, so shutdown cannot

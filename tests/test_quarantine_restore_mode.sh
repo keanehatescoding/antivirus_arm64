@@ -17,7 +17,12 @@
 # A concurrent scan must not quarantine the file between the rename and the
 # chmod, so the inode is held (quarantine_inode_lock()) across both. But a
 # scan must never wait for another scan's quarantine, of the same file or any
-# other: a slow one would delay its verdict.
+# other: a slow one would delay its verdict. If a scan cannot identify its
+# inode it still quarantines, and excludes every restore meanwhile.
+#
+# A DELETE during a RESTORE of the same entry must be refused: it would take
+# the half-restored entry for a leftover sidecar and erase the only record of
+# the file's owner and mode.
 #
 # Builds the real functions from avd.c into a harness and runs it on files this
 # user owns. No root, no module, no VM.
@@ -41,10 +46,17 @@ for sym in 'struct quarantine_hold {' \
            'static void quarantine_inode_unlock(' \
            'static void quarantine_scanned(' \
            'struct quarantine_meta {' 'static int restore_owner_and_mode(' \
-           'static void cmd_quarantine_restore('; do
+           'struct quarantine_claim {' \
+           'static struct quarantine_claim *quarantine_claims;' \
+           'static pthread_mutex_t quarantine_claims_lock' \
+           'static void quarantine_claimed(' \
+           'static const char *quarantine_restore(' \
+           'static const char *quarantine_delete(' \
+           'static void cmd_quarantine_restore(' \
+           'static void cmd_quarantine_delete('; do
     case "$sym" in
         'struct '*' {') end='^};' ;;
-        *quarantine_holds*) end=';$' ;;
+        *quarantine_holds*|*quarantine_claims*) end=';$' ;;
         *) end='^}' ;;
     esac
     awk -v pat="$sym" -v end="$end" \
@@ -91,7 +103,9 @@ static bool meta_unlinked;
 static int spy_unlink(const char *path) {
   size_t n = strlen(path);
 
-  meta_unlinked = n > 5 && strcmp(path + n - 5, ".meta") == 0;
+  if (n <= 5 || strcmp(path + n - 5, ".meta") != 0)
+    return unlink(path);
+  meta_unlinked = true;
   return 0;
 }
 static bool lock_held(const struct stat *st);
@@ -112,6 +126,34 @@ static int write_all(int fd, const char *buf, size_t len) {
   (void)fd;
   snprintf(reply, sizeof(reply), "%.*s", (int)len, buf);
   return 0;
+}
+
+/* Commands arriving in the middle of a restore of entry "e". */
+static void cmd_quarantine_restore(int fd, const char *id);
+static void cmd_quarantine_delete(int fd, const char *id);
+static bool probing;
+static int probes_run, probes_refused, others_refused;
+static void probe_claim(void) {
+  if (!probing)
+    return;
+  probing = false; /* not from inside the probes themselves */
+  for (int i = 0; i < 3; i++) {
+    reply[0] = '\0';
+    if (i == 0)
+      cmd_quarantine_delete(-1, "e");
+    else if (i == 1)
+      cmd_quarantine_restore(-1, "e");
+    else {
+      bool saved = meta_unlinked; /* only entry "e"'s sidecar counts */
+
+      cmd_quarantine_delete(-1, "other");
+      meta_unlinked = saved;
+    }
+    if (strstr(reply, "in progress"))
+      *(i < 2 ? &probes_refused : &others_refused) += 1;
+  }
+  probes_run++;
+  probing = true;
 }
 
 /* Records the file's mode as the rename is issued; can also fail it. */
@@ -137,6 +179,7 @@ static int spy_fchmod(int fd, mode_t mode) {
   struct stat st;
 
   locked_at_chmod = fstat(fd, &st) == 0 && lock_held(&st);
+  probe_claim();
   if (fchmod_errno) {
     errno = fchmod_errno;
     return -1;
@@ -174,19 +217,21 @@ static bool lock_held(const struct stat *st) {
 }
 
 /* Stands in for the real one: only records that a scan got this far. */
-static bool quarantined, locked_at_quarantine;
+static bool quarantined, locked_at_quarantine, any_at_quarantine;
 static void quarantine_file(int fd, const char *path, const char *rule_name,
                             const char *sha256_hex) {
   struct stat st;
 
   (void)path, (void)rule_name, (void)sha256_hex;
   quarantined = true;
+  any_at_quarantine = quarantine_holds && quarantine_holds->any;
   locked_at_quarantine = fstat(fd, &st) == 0 && lock_held(&st);
 }
 
 /* Takes and drops the hold on one inode from another thread. */
 struct locker {
   struct stat st;
+  bool any; /* a scan that could not identify its inode */
   bool restore;
   pthread_t tid;
   bool got;
@@ -195,7 +240,7 @@ static void *locker_main(void *arg) {
   struct locker *l = arg;
   struct quarantine_hold hold;
 
-  quarantine_inode_lock(&hold, &l->st, l->restore);
+  quarantine_inode_lock(&hold, l->any ? NULL : &l->st, l->restore);
   __atomic_store_n(&l->got, true, __ATOMIC_SEQ_CST);
   quarantine_inode_unlock(&hold);
   return NULL;
@@ -325,7 +370,10 @@ int main(int argc, char **argv) {
     rename_errno = fail == 1 ? EXDEV : 0;
     fchmod_errno = fail == 2 ? EIO : 0;
     meta_unlinked = locked_at_rename = locked_at_chmod = false;
+    probing = fail != 1; /* a failed rename never gets to the chmod */
+    probes_run = probes_refused = others_refused = 0;
     cmd_quarantine_restore(-1, "e");
+    probing = false;
     got = stat(alias, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
     snprintf(what, sizeof(what),
              "%s: alias at %04o when renamed, %04o after",
@@ -339,12 +387,24 @@ int main(int argc, char **argv) {
     check(meta_unlinked == !fail, "  sidecar removed only on success");
     check(locked_at_rename && (fail == 1 || locked_at_chmod) && !quarantine_holds,
           "  inode held from rename to chmod, then released");
-    if (fail && unlink(fail == 1 ? entry : cur_meta.original_path) != 0)
+    if (fail != 1)
+      check(probes_run == 1 && probes_refused == 2 && others_refused == 0,
+            "  meanwhile DELETE and RESTORE of this entry are refused, of "
+            "another not");
+    if (fail) {
+      reply[0] = '\0';
+      cmd_quarantine_delete(-1, "e2");
+      cmd_quarantine_delete(-1, "e");
+      check(!quarantine_claims && reply[0] && !strstr(reply, "in progress"),
+            "  DELETE of this entry is accepted again afterwards");
+    }
+    if (fail == 1 ? access(entry, F_OK) == 0
+                  : fail && unlink(cur_meta.original_path) != 0)
       return 2;
   }
 
-  /* The scan side: quarantines with the inode held, and not at all if the
-   * inode cannot be identified, since a restore of it might be under way. */
+  /* The scan side: quarantines with the inode held, or with every inode
+   * held if it cannot identify its own. */
   fd = fresh(dir, "scanned");
   quarantine_scanned(fd, "scanned", "rule", "");
   check(quarantined && locked_at_quarantine && !quarantine_holds,
@@ -353,45 +413,54 @@ int main(int argc, char **argv) {
   fstat_errno = ESTALE;
   quarantine_scanned(fd, "scanned", "rule", "");
   fstat_errno = 0;
-  check(!quarantined && !quarantine_holds,
-        "scan: failed fstat leaves the file alone");
+  check(quarantined && any_at_quarantine && !quarantine_holds,
+        "scan: failed fstat still quarantines, holding every inode");
   close(fd);
 
-  /* Who waits for whom, holding one file as a scan and then as a restore. */
-  for (int held = 0; held < 2; held++) {
+  /* Who waits for whom, holding one file as a scan, then as a restore, then
+   * an unidentified one as a scan. */
+  for (int held = 0; held < 3; held++) {
     static const struct {
-      bool same, restore, waits[2]; /* waits[held] */
+      bool same, any, restore, waits[3]; /* waits[held] */
       const char *what;
     } want[] = {
-        {false, false, {false, false}, "scan of another file"},
-        {false, true, {false, false}, "restore of another file"},
-        {true, false, {false, true}, "scan of the same file"},
-        {true, true, {true, true}, "restore of the same file"},
+        {false, false, false, {false, false, false}, "scan of another file"},
+        {false, false, true, {false, false, true}, "restore of another file"},
+        {true, false, false, {false, true, false}, "scan of the same file"},
+        {true, false, true, {true, true, true}, "restore of the same file"},
+        {false, true, false, {false, true, false},
+         "scan of an unidentified file"},
     };
-    struct locker l[4] = {0};
+    static const char *const names[3][2] = {
+        {"a0", "b0"}, {"a1", "b1"}, {"a2", "b2"}};
+    struct locker l[5] = {0};
     struct quarantine_hold hold;
-    int a = fresh(dir, held ? "a1" : "a0"), b = fresh(dir, held ? "b1" : "b0");
-    bool ok[4];
+    int a = fresh(dir, names[held][0]), b = fresh(dir, names[held][1]);
+    bool ok[5];
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
       if (fstat(want[i].same ? a : b, &l[i].st) != 0)
         return 2;
+      l[i].any = want[i].any;
       l[i].restore = want[i].restore;
     }
     close(a);
     close(b);
-    quarantine_inode_lock(&hold, &l[2].st, held);
-    for (int i = 0; i < 4; i++)
+    quarantine_inode_lock(&hold, held == 2 ? NULL : &l[2].st, held == 1);
+    for (int i = 0; i < 5; i++)
       if (pthread_create(&l[i].tid, NULL, locker_main, &l[i]) != 0)
         return 2;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
       ok[i] = want[i].waits[held] ? !got_within(&l[i], 300)
                                   : got_within(&l[i], 5000);
     quarantine_inode_unlock(&hold);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
       ok[i] = got_within(&l[i], 5000) && ok[i];
       snprintf(what, sizeof(what), "during a %s: %s %s",
-               held ? "restore" : "scan's quarantine", want[i].what,
+               held == 0   ? "scan's quarantine"
+               : held == 1 ? "restore"
+                           : "quarantine after a failed fstat",
+               want[i].what,
                want[i].waits[held] ? "waits its turn" : "goes ahead");
       check(ok[i], what);
       if (__atomic_load_n(&l[i].got, __ATOMIC_SEQ_CST))
@@ -399,7 +468,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* Both warnings are one line each whatever the filename holds. */
+  /* The warning is one line whatever the filename holds. */
   {
     char log[PATH_MAX], buf[4096];
     int saved = dup(STDERR_FILENO), lfd;
@@ -419,20 +488,6 @@ int main(int argc, char **argv) {
     check(rc == 0 && got == 0755 && strstr(buf, "x%0Aavd: FORGED") &&
               strchr(buf, '\n') == buf + strlen(buf) - 1,
           "mode-mismatch warning escapes a newline in the filename");
-
-    if (ftruncate(lfd, 0) != 0 || lseek(lfd, 0, SEEK_SET) != 0 ||
-        dup2(lfd, STDERR_FILENO) < 0)
-      return 2;
-    fstat_errno = ESTALE;
-    quarantine_scanned(lfd, "x\navd: FORGED", "rule", "");
-    fstat_errno = 0;
-    fflush(stderr);
-    dup2(saved, STDERR_FILENO);
-    n = pread(lfd, buf, sizeof(buf) - 1, 0);
-    buf[n > 0 ? n : 0] = '\0';
-    check(strstr(buf, "x%0Aavd: FORGED") &&
-              strchr(buf, '\n') == buf + strlen(buf) - 1,
-          "failed-fstat warning escapes a newline in the filename");
   }
 
   printf("quarantine restore mode: %s\n", fails ? "FAILED" : "all passed");
