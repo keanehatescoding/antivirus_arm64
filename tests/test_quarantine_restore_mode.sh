@@ -21,8 +21,10 @@
 # inode it still quarantines, and excludes every restore meanwhile. The
 # restore gives up, with nothing changed, before its client would.
 #
-# A second scan of an inode that is already quarantined finds it at mode 0000
-# and must record the mode from the earlier entry instead.
+# A scan records the mode it finds, even 0000 on an inode that is already
+# quarantined: an older entry's mode could grant more than the file now has.
+# And if quarantining has to copy the file, the copy is held as well until it
+# is locked down.
 #
 # A DELETE during a RESTORE of the same entry must be refused: it would take
 # the half-restored entry for a leftover sidecar and erase the only record of
@@ -551,20 +553,26 @@ mkdir -p "$BUILD_DIR/q"
 # --- the mode a scan records, with the real quarantine_file() ---
 
 : > "$BUILD_DIR/qfile.inc"
-for sym in 'struct quarantine_meta {' \
-           'static int read_quarantine_meta(' \
+for sym in 'struct quarantine_hold {' \
+           'static struct quarantine_hold *quarantine_holds;' \
+           'static pthread_mutex_t quarantine_holds_lock' \
+           'static pthread_cond_t quarantine_holds_cv' \
+           'static bool quarantine_inode_lock(' \
+           'static void quarantine_inode_unlock(' \
+           'struct quarantine_meta {' \
            'static int write_quarantine_meta(' \
            'static int copy_fd_to_at(' \
            'static int unlink_original_pinned(' \
-           'static mode_t quarantined_mode(' \
            'static void quarantine_file('; do
-    case "$sym" in 'struct '*) end='^};' ;; *) end='^}' ;; esac
-    # A declaration first would be a prototype: take the definition.
-    awk -v pat="$sym" -v end="$end" '
-        !b && index($0, pat)==1 {b=1; buf=""}
-        b {buf = buf $0 "\n"}
-        b && $0 ~ /;$/ && buf !~ /\{/ {b=0}
-        b && $0 ~ end {printf "%s\n", buf; exit}' "$AVD" >> "$BUILD_DIR/qfile.inc"
+    case "$sym" in
+        'struct '*) end='^};' ;;
+        *quarantine_holds*) end=';$' ;;
+        *) end='^}' ;;
+    esac
+    awk -v pat="$sym" -v end="$end" \
+        'index($0, pat)==1 {b=1} b{print} b && $0 ~ end {exit}' \
+        "$AVD" >> "$BUILD_DIR/qfile.inc"
+    echo >> "$BUILD_DIR/qfile.inc"
     if ! grep -qF "$sym" "$BUILD_DIR/qfile.inc"; then
         echo "FAIL: could not extract '$sym' from $AVD"
         exit 1
@@ -579,8 +587,8 @@ cat > "$BUILD_DIR/qfile.c" <<'EOF'
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -593,6 +601,7 @@ cat > "$BUILD_DIR/qfile.c" <<'EOF'
 #include "wire_escape.h"
 #define SIDECAR ".meta"
 #define AV_RULE_NAME_MAXLEN 63
+#define QUARANTINE_RESTORE_WAIT_SECS 10
 static const char *quarantine_dir;
 static int write_all(int fd, const char *buf, size_t len) {
   return write(fd, buf, len) == (ssize_t)len ? 0 : -1;
@@ -600,18 +609,45 @@ static int write_all(int fd, const char *buf, size_t len) {
 static int open_quarantine_dir(void) {
   return open(quarantine_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
-/* AT_EMPTY_PATH needs a capability; this makes the same hard link. */
+/* AT_EMPTY_PATH needs a capability; this makes the same hard link, or fails
+ * so that the file is copied. */
+static int linkat_errno_inj;
 static int spy_linkat(int fd, const char *from, int dfd, const char *to,
                       int flags) {
   char p[64];
 
   (void)from, (void)flags;
+  if (linkat_errno_inj) {
+    errno = linkat_errno_inj;
+    return -1;
+  }
   snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
   return linkat(AT_FDCWD, p, dfd, to, AT_SYMLINK_FOLLOW);
 }
+static int spy_fchmodat(int dfd, const char *name, mode_t mode, int flags);
 #define linkat spy_linkat
+#define fchmodat spy_fchmodat
 #include "qfile.inc"
 #undef linkat
+#undef fchmodat
+
+/* Notes whether the entry being locked down is held; can also fail. */
+static bool entry_held;
+static int fchmodat_errno;
+static int spy_fchmodat(int dfd, const char *name, mode_t mode, int flags) {
+  struct stat st;
+
+  entry_held = false;
+  if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+    for (struct quarantine_hold *h = quarantine_holds; h; h = h->next)
+      if (!h->any && h->dev == st.st_dev && h->ino == st.st_ino)
+        entry_held = true;
+  if (fchmodat_errno) {
+    errno = fchmodat_errno;
+    return -1;
+  }
+  return fchmodat(dfd, name, mode, flags);
+}
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -626,45 +662,33 @@ static const char *in(const char *dir, const char *name) {
   return path;
 }
 
-/* The sidecar whose ORIGINAL_PATH ends in "/<name>". Rewrites its owner if
- * `uid` is not -1. Returns the recorded mode, or -1. */
-static int sidecar(const char *name, uid_t uid) {
+/* The mode in the sidecar whose ORIGINAL_PATH ends in "/<name>", or -1. */
+static int sidecar(const char *name) {
   DIR *d = opendir(quarantine_dir);
   struct dirent *de;
   int mode = -1;
 
   while (d && (de = readdir(d))) {
-    char buf[8192], *m;
-    const char *end;
-    size_t n;
+    char line[8192];
+    size_t n = strlen(de->d_name), len;
+    int m = -1;
     FILE *f;
 
-    n = strlen(de->d_name);
     if (n < strlen(SIDECAR) || strcmp(de->d_name + n - strlen(SIDECAR), SIDECAR))
       continue;
-    f = fopen(in(quarantine_dir, de->d_name), "r+");
-    if (!f)
-      continue;
-    n = fread(buf, 1, sizeof(buf) - 1, f);
-    buf[n] = '\0';
-    m = strstr(buf, "ORIGINAL_PATH=");
-    end = m ? strchr(m, '\n') : NULL;
-    if (end && (size_t)(end - m) > strlen(name) &&
-        end[-(ptrdiff_t)strlen(name) - 1] == '/' &&
-        !strncmp(end - strlen(name), name, strlen(name))) {
-      m = strstr(buf, "ORIGINAL_MODE=");
-      mode = m ? (int)strtol(m + 14, NULL, 8) : -1;
-      m = strstr(buf, "ORIGINAL_UID=");
-      if (uid != (uid_t)-1 && m) {
-        const char *rest = strchr(m, '\n');
-
-        rewind(f);
-        fprintf(f, "%.*sORIGINAL_UID=%u%s", (int)(m - buf), buf, uid, rest);
-        if (ftruncate(fileno(f), ftell(f)) != 0)
-          mode = -1;
-      }
+    f = fopen(in(quarantine_dir, de->d_name), "r");
+    while (f && fgets(line, sizeof(line), f)) {
+      line[strcspn(line, "\n")] = '\0';
+      len = strlen(line);
+      if (!strncmp(line, "ORIGINAL_MODE=", 14))
+        m = (int)strtol(line + 14, NULL, 8);
+      else if (!strncmp(line, "ORIGINAL_PATH=", 14) && len > strlen(name) &&
+               line[len - strlen(name) - 1] == '/' &&
+               !strcmp(line + len - strlen(name), name))
+        mode = m;
     }
-    fclose(f);
+    if (f)
+      fclose(f);
   }
   if (d)
     closedir(d);
@@ -696,26 +720,30 @@ int main(int argc, char **argv) {
   if (link(path, alias) != 0)
     return 2;
   quarantine_file(fd, in(argv[1], "first"), "rule", "");
-  check(sidecar("first", -1) == 04755 && fstat(fd, &st) == 0 &&
+  check(sidecar("first") == 04755 && fstat(fd, &st) == 0 &&
             (st.st_mode & 07777) == 0,
         "first scan records 4755 and leaves the inode at 0000");
   quarantine_file(fd, in(argv[1], "second"), "rule", "");
-  check(sidecar("second", -1) == 04755,
-        "second scan of the same inode records 4755, not 0000");
+  check(sidecar("second") == 0,
+        "second scan records the 0000 it finds, not the older entry's 4755");
   close(fd);
 
-  fd = make(argv[1], "plain", 0);
-  quarantine_file(fd, in(argv[1], "plain"), "rule", "");
-  check(sidecar("plain", -1) == 0, "a file that really was 0000 stays 0000");
-  close(fd);
+  /* The copy fallback: no hold but its own, as nothing here calls
+   * quarantine_scanned(). */
+  linkat_errno_inj = EXDEV;
+  for (int fail = 0; fail < 2; fail++) {
+    const char *name = fail ? "copyfail" : "copy";
 
-  fd = make(argv[1], "mine", 04755);
-  quarantine_file(fd, in(argv[1], "mine"), "rule", "");
-  sidecar("mine", getuid() + 1);
-  quarantine_file(fd, in(argv[1], "theirs"), "rule", "");
-  check(sidecar("theirs", -1) == 0,
-        "a mode recorded under another owner is not used");
-  close(fd);
+    fd = make(argv[1], name, 0640);
+    entry_held = false;
+    fchmodat_errno = fail ? EIO : 0;
+    quarantine_file(fd, in(argv[1], name), "rule", "");
+    check(entry_held && !quarantine_holds &&
+              (access(in(argv[1], name), F_OK) == 0) == fail,
+          fail ? "a copy whose lockdown fails is released, original kept"
+               : "a copy is held until it is locked down, then released");
+    close(fd);
+  }
 
   printf("quarantine recorded mode: %s\n", fails ? "FAILED" : "all passed");
   return fails ? 1 : 0;
@@ -725,7 +753,7 @@ EOF
 mkdir -p "$BUILD_DIR/files" "$BUILD_DIR/store"
 if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$BUILD_DIR" \
         -I"$REPO_ROOT/userspace/avd" \
-        -o "$BUILD_DIR/qfile" "$BUILD_DIR/qfile.c" 2> "$BUILD_DIR/cc.log"; then
+        -o "$BUILD_DIR/qfile" "$BUILD_DIR/qfile.c" -lpthread 2> "$BUILD_DIR/cc.log"; then
     echo "FAIL: quarantine_file() harness did not compile"
     cat "$BUILD_DIR/cc.log"
     exit 1

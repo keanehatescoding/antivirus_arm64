@@ -2031,53 +2031,6 @@ static int unlink_original_pinned(const char *path, const struct stat *want) {
 }
 
 /*
- * The mode a file had before an earlier quarantine set it to 0000, or 0 if
- * no entry records one. Quarantining hard-links the file, so another link or
- * an fd opened earlier reaches the same, now mode-0000, inode, and a second
- * scan of it would record 0000 as the original mode. The earlier entry's
- * sidecar has the real one: it is written before that chmod. Used only while
- * owner and group still match, so set-uid never moves to another owner.
- */
-static mode_t quarantined_mode(int qdirfd, const struct stat *want) {
-  static const char suffix[] = ".quarantined";
-  char entry[PATH_MAX];
-  struct quarantine_meta meta;
-  struct dirent *de;
-  struct stat st;
-  mode_t mode = 0;
-  DIR *dir;
-  int fd;
-
-  /* A new open file description: readdir() moves the offset. */
-  fd = openat(qdirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0)
-    return 0;
-  dir = fdopendir(fd);
-  if (!dir) {
-    close(fd);
-    return 0;
-  }
-  while (mode == 0 && (de = readdir(dir)) != NULL) {
-    size_t len = strlen(de->d_name);
-
-    if (len < sizeof(suffix) ||
-        strcmp(de->d_name + len - (sizeof(suffix) - 1), suffix) != 0 ||
-        fstatat(qdirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
-        st.st_dev != want->st_dev || st.st_ino != want->st_ino)
-      continue;
-    /* Through the pinned directory, like every other access here. */
-    if (snprintf(entry, sizeof(entry), "/proc/self/fd/%d/%s.meta", qdirfd,
-                 de->d_name) >= (int)sizeof(entry) ||
-        read_quarantine_meta(entry, &meta) != 0)
-      continue;
-    if (meta.original_uid == want->st_uid && meta.original_gid == want->st_gid)
-      mode = meta.original_mode & 07777;
-  }
-  closedir(dir);
-  return mode;
-}
-
-/*
  * Moves the already-open file `fd` into the quarantine directory and
  * chmod's it to 0000 (unreadable/unwritable/unexecutable by anyone,
  * including root without an explicit chmod back - a deliberate speed
@@ -2149,6 +2102,7 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
   struct stat orig_st;
   bool have_orig_st;
   bool linked;
+  struct quarantine_hold copy_hold;
   int qdirfd;
 
   qdirfd = open_quarantine_dir();
@@ -2163,10 +2117,13 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
    * permissions, for write_quarantine_meta()'s restore record - not to
    * be confused with the fd_st fstat() later on, which is a distinct,
    * unrelated identity recheck immediately before the original's
-   * unlink(). */
+   * unlink().
+   *
+   * If an earlier scan already locked this inode down (another hard link,
+   * or an fd opened before that), this reads 0000. It is recorded as is:
+   * an owner's own chmod 0000 looks the same, so taking the mode from the
+   * earlier entry could grant more on restore than the file had. */
   have_orig_st = (fstat(fd, &orig_st) == 0);
-  if (have_orig_st && (orig_st.st_mode & 07777) == 0)
-    orig_st.st_mode |= quarantined_mode(qdirfd, &orig_st);
 
   base = strrchr(path, '/');
   base = base ? base + 1 : path;
@@ -2225,6 +2182,21 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
     }
   }
 
+  /* The caller holds fd's inode, and a copy is a new one. Hold it too, until
+   * it is locked down: the sidecar makes it restorable, and a restore could
+   * otherwise move it out before the fchmodat(). No restore can know this
+   * entry yet, so this waits only if the fstatat() fails, and then only for
+   * a restore's short hold. */
+  if (!linked) {
+    struct stat copy_st;
+
+    quarantine_inode_lock(
+        &copy_hold,
+        fstatat(qdirfd, name, &copy_st, AT_SYMLINK_NOFOLLOW) == 0 ? &copy_st
+                                                                  : NULL,
+        false);
+  }
+
   /* Sidecar metadata written before the chmod(dest, 0000) below, and
    * before the original is touched at all - the whole point of this
    * file is to survive even if a later step here fails, so the
@@ -2258,9 +2230,13 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
             "without a locked-down copy to show for it\n",
             path, dest, strerror(errno));
     unlinkat(qdirfd, name, 0);
+    if (!linked)
+      quarantine_inode_unlock(&copy_hold);
     close(qdirfd);
     return;
   }
+  if (!linked)
+    quarantine_inode_unlock(&copy_hold);
 
   /* Unlike the initial fd open at the top of handle_scan_request()
    * (which fails open on an inconclusive lstat - see that function's
