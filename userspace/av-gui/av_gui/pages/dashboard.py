@@ -10,6 +10,7 @@ from .. import avd_client, path_validation, procfs_client
 _ROWS = [
     "avd status", "uptime", "rules loaded", "fuzzy corpus entries",
     "TLSH corpus entries", "scan queue depth", "scan worker threads",
+    "fanotify allowed", "fanotify denied", "fanotify undecided",
     "fanotify overflows",
     "signatures", "trusted binaries", "protected paths",
     "daemon-unavailable policy",
@@ -20,8 +21,8 @@ _ROWS = [
 # Row-index slices for the two independent data sources, so a failure in
 # one resets only its own rows (the scan-metric rows are appended after
 # the procfs rows and belong to the avd source).
-_AVD_STATUS_ROWS = _ROWS[1:8] + _ROWS[12:]
-_PROCFS_ROWS = _ROWS[8:12]
+_AVD_STATUS_ROWS = _ROWS[1:11] + _ROWS[15:]
+_PROCFS_ROWS = _ROWS[11:15]
 
 
 class Page:
@@ -66,8 +67,11 @@ class Page:
             self._set("scan queue depth", st["scan_queue_len"])
             self._set("scan worker threads", st["scan_threads"])
             # .get(): older daemons answer a 6- or 10-field STATUS with
-            # no scan-metric counters - show "-" rather than failing the
-            # whole refresh against them.
+            # no fanotify/scan-metric counters - show "-" rather than
+            # failing the whole refresh against them.
+            self._set("fanotify allowed", st.get("fanexec_allowed", "-"))
+            self._set("fanotify denied", st.get("fanexec_denied", "-"))
+            self._set("fanotify undecided", st.get("fanexec_undecided", "-"))
             self._set("fanotify overflows", st.get("fanexec_overflows", "-"))
             self._set("scans total", st.get("scan_total", "-"))
             self._set("scans malicious", st.get("scan_malicious", "-"))
