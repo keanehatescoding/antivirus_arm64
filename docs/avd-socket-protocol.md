@@ -113,6 +113,23 @@ and avctl); the GUI mirrors the decode side in
 stripped (exactly what `QUARANTINE LIST` returns in its first field) -
 not a path, must not contain `/`.
 
+`OK` to `QUARANTINE RESTORE` means the file is back at its original path.
+Check the owner and mode in these cases:
+
+- **Set-uid/set-gid.** These bits come back only if the file is unchanged
+  since the scan (same SHA-256) and no process still has it open for writing.
+  Otherwise, or if the scan recorded no SHA-256 (as for files over 256 MiB),
+  the file is restored without them and avd logs why. If it changes during
+  that check, the reply is `ERR the quarantined file changed while it was
+  being checked - it is still quarantined, try again`.
+- **Files with several hard links.** Links to one file share its owner and
+  mode. If two of them are quarantined, each has its own entry, but the later
+  scan finds the file already locked down and records mode 0000. Restoring
+  either entry sets the owner and mode for both, so restoring the later one
+  leaves the file at 0000, even if the other was restored before. avd does not
+  guess the earlier mode, because the owner may have set 0000 on purpose: set
+  it by hand with `chmod`.
+
 ## Authorization
 
 Gated **per command, not per connection** - the kernel's IOC `/proc`

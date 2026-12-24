@@ -26,6 +26,10 @@
 # And if quarantining has to copy the file, the copy is held as well until it
 # is locked down.
 #
+# Set-uid/set-gid come back only on the bytes that were scanned, with no
+# writer left who could change them. And a restore looks up no path while it
+# holds the inode: an unresponsive mount would block scans of that file.
+#
 # A DELETE during a RESTORE of the same entry must be refused: it would take
 # the half-restored entry for a leftover sidecar and erase the only record of
 # the file's owner and mode.
@@ -56,6 +60,7 @@ for sym in 'struct quarantine_hold {' \
            'static struct quarantine_claim *quarantine_claims;' \
            'static pthread_mutex_t quarantine_claims_lock' \
            'static void quarantine_claimed(' \
+           'static bool restore_setid_ok(' \
            'static const char *quarantine_restore(' \
            'static const char *quarantine_delete(' \
            'static void cmd_quarantine_restore(' \
@@ -88,15 +93,19 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "sha256.h"
+#define MAX_FUZZY_TLSH_FILE_SIZE (256 * 1024 * 1024)
 #include "wire_escape.h"
 #define AV_RULE_NAME_MAXLEN 63
 
@@ -170,12 +179,40 @@ static void probe_claim(void) {
 static mode_t mode_at_rename;
 static int rename_errno;
 static bool locked_at_rename, locked_at_chmod;
+/* A path looked up with an inode held, or a rename not relative to an
+ * already open directory. */
+static int held_lookups;
+static bool any_held(void);
+static int spy_open(const char *path, int flags, ...) {
+  held_lookups += any_held();
+  return open(path, flags);
+}
+static int spy_fstatat(int dfd, const char *path, struct stat *st, int flags) {
+  held_lookups += any_held();
+  return fstatat(dfd, path, st, flags);
+}
+/* Optionally changes the file (its ctime) right after it was hashed. */
+static bool touch_after_hash;
+static int hashed_held;
+static int spy_sha256_fd(int fd, char hex[65], size_t max) {
+  int rc = sha256_fd(fd, hex, max);
+  struct stat st;
+
+  hashed_held += any_held();
+  if (touch_after_hash) {
+    usleep(20000); /* past a coarse timestamp's tick */
+    if (fstat(fd, &st) != 0 || fchmod(fd, st.st_mode & 07777) != 0)
+      return -1;
+  }
+  return rc;
+}
 static int spy_renameat2(int ofd, const char *from, int nfd, const char *to,
                          unsigned flags) {
   struct stat st;
 
   mode_at_rename = stat(from, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
   locked_at_rename = lock_held(&st);
+  held_lookups += nfd < 0 || strchr(to, '/') != NULL;
   if (rename_errno) {
     errno = rename_errno;
     return -1;
@@ -208,12 +245,27 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #define fchown spy_fchown
 #define renameat2 spy_renameat2
 #define fchmod spy_fchmod
+#define open spy_open
+#define fstatat spy_fstatat
+#define sha256_fd spy_sha256_fd
 #include "func.inc"
+#undef open
+#undef fstatat
+#undef sha256_fd
 #undef fstat
 #undef renameat2
 #undef fchmod
 #undef fchown
 #undef unlink
+
+static bool any_held(void) {
+  bool held;
+
+  pthread_mutex_lock(&quarantine_holds_lock);
+  held = quarantine_holds != NULL;
+  pthread_mutex_unlock(&quarantine_holds_lock);
+  return held;
+}
 
 static bool lock_held(const struct stat *st) {
   bool held = false;
@@ -268,6 +320,9 @@ static int read_quarantine_meta(const char *entry,
   *m = cur_meta;
   return 0;
 }
+
+#define EMPTY_SHA256 \
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -376,6 +431,7 @@ int main(int argc, char **argv) {
     cur_meta.original_mode = 04755;
     cur_meta.original_uid = me;
     cur_meta.original_gid = mygid;
+    strcpy(cur_meta.sha256_hex, EMPTY_SHA256);
     quarantine_dir = dir;
     rename_errno = fail == 1 ? EXDEV : 0;
     fchmod_errno = fail == 2 ? EIO : 0;
@@ -443,6 +499,66 @@ int main(int argc, char **argv) {
     check(strncmp(reply, "OK", 2) == 0 &&
               access(cur_meta.original_path, F_OK) == 0,
           "  and succeeds once the scan is done");
+  }
+
+  /* When set-uid/set-gid come back. */
+  {
+    enum { SAME, CHANGED, NODIGEST, WRITER, MAPPED, LIVE, TOUCHED, PLAIN };
+    static const struct {
+      mode_t mode, want;
+      const char *what;
+    } c[] = {
+        [SAME] = {06755, 06755, "unchanged file: 6755 kept"},
+        [CHANGED] = {06755, 0755, "changed since the scan: 0755"},
+        [NODIGEST] = {06755, 0755, "no SHA-256 recorded: 0755"},
+        [WRITER] = {06755, 0755, "still open for writing: 0755"},
+        [MAPPED] = {06755, 0755, "still mapped writable: 0755"},
+        [LIVE] = {06755, 0755, "not locked down (link restored): 0755"},
+        [TOUCHED] = {06755, 0, "changed during the check: refused"},
+        [PLAIN] = {0640, 0640, "changed, no set-uid/set-gid: 0640 kept"},
+    };
+
+    held_lookups = hashed_held = 0;
+    for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) {
+      char entry[PATH_MAX];
+      struct stat st;
+      void *map = NULL;
+      bool ok;
+
+      snprintf(entry, sizeof(entry), "%s/e.quarantined", dir);
+      if ((unlink(cur_meta.original_path) != 0 && errno != ENOENT) ||
+          (unlink(entry) != 0 && errno != ENOENT))
+        return 2;
+      fd = fresh(dir, "e.quarantined");
+      if (((i == CHANGED || i == PLAIN) && write(fd, "x", 1) != 1) ||
+          fchmod(fd, i == LIVE ? 0755 : 0400) != 0)
+        return 2;
+      strcpy(cur_meta.sha256_hex, i == NODIGEST ? "" : EMPTY_SHA256);
+      cur_meta.original_mode = c[i].mode;
+      if (i == MAPPED && (map = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED, fd, 0)) == MAP_FAILED)
+        return 2;
+      if (i != WRITER)
+        close(fd);
+      touch_after_hash = i == TOUCHED;
+      cmd_quarantine_restore(-1, "e");
+      touch_after_hash = false;
+      if (i == WRITER)
+        close(fd);
+      if (map)
+        munmap(map, 4096);
+      if (i == TOUCHED)
+        ok = strstr(reply, "still quarantined") && access(entry, F_OK) == 0 &&
+             access(cur_meta.original_path, F_OK) != 0;
+      else
+        ok = strncmp(reply, "OK", 2) == 0 &&
+             stat(cur_meta.original_path, &st) == 0 &&
+             (st.st_mode & 07777) == c[i].want;
+      snprintf(what, sizeof(what), "restore: %s", c[i].what);
+      check(ok && !quarantine_holds, what);
+    }
+    check(!held_lookups && !hashed_held,
+          "restore looks up no path and hashes nothing with the inode held");
   }
 
   /* The scan side: quarantines with the inode held, or with every inode
@@ -539,7 +655,8 @@ EOF
 
 if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$BUILD_DIR" \
         -I"$REPO_ROOT/userspace/avd" \
-        -o "$BUILD_DIR/harness" "$BUILD_DIR/harness.c" -lpthread 2> "$BUILD_DIR/cc.log"; then
+        -o "$BUILD_DIR/harness" "$BUILD_DIR/harness.c" \
+        "$REPO_ROOT/userspace/avd/sha256.c" -lpthread 2> "$BUILD_DIR/cc.log"; then
     echo "FAIL: harness did not compile"
     cat "$BUILD_DIR/cc.log"
     exit 1

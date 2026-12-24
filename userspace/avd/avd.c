@@ -490,8 +490,11 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  * Quarantining can mean a slow copy and sync, and a worker must not miss
  * its verdict's reply deadline waiting for someone else's. So the hold is
  * per inode, and scans share it: only a restore excludes others, and it
- * holds the inode for a rename, a chown and a chmod, never for a copy. The
- * long wait falls on the restore. Each holder is on
+ * holds the inode for a rename, a chown and a chmod, never for a copy, a
+ * hash or a path lookup: the destination directory is opened beforehand, so
+ * an unresponsive mount there cannot hold up a scan. The rename then either
+ * stays on the quarantine directory's own mount or fails at once. The long
+ * wait falls on the restore. Each holder is on
  * its caller's stack, linked in while it owns the inode;
  * quarantine_holds_lock only guards the list and is never held across file
  * I/O.
@@ -5512,6 +5515,51 @@ static void quarantine_claimed(int fd, const char *id,
     write_all(fd, "OK\n", 3);
 }
 
+/* Whether set-uid/set-gid may go back on the quarantined file: only if it
+ * still holds the bytes that were scanned and nobody can change them. A
+ * hard-linked entry is the original inode, so a process that had it open for
+ * writing before it was locked down still can, also through a mapping, which
+ * does not clear set-uid the way write() does.
+ *
+ * The file must be locked down and avd's own, so that nobody else can open
+ * it or chmod it. (An fchown() this early costs nothing: the sidecar has the
+ * owner, and a copied entry is avd's anyway.) A read lease is then granted
+ * only if no writer is left. It is a probe, dropped again at once.
+ *
+ * Reads the whole file, so call it without holding the inode. *st gets the
+ * state that was checked; if st_ctim differs later, check again. */
+static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
+                             const char *dest, struct stat *st) {
+  const mode_t unlocked = 07333; /* anything but read */
+  const char *why = NULL;
+  char hex[65];
+
+  if (fstat(qfd, st) != 0 || (st->st_mode & unlocked))
+    why = "it is not locked down";
+  else if ((st->st_uid != geteuid() &&
+            fchown(qfd, geteuid(), (gid_t)-1) != 0) ||
+           fstat(qfd, st) != 0 || (st->st_mode & unlocked))
+    why = "it could not be secured for checking";
+  else if (fcntl(qfd, F_SETLEASE, F_RDLCK) != 0)
+    why = errno == EAGAIN ? "a process still has it open for writing"
+                          : "open writers could not be ruled out";
+  else {
+    fcntl(qfd, F_SETLEASE, F_UNLCK);
+    if (!meta->sha256_hex[0])
+      why = "the scan recorded no SHA-256";
+    else if (sha256_fd(qfd, hex, MAX_FUZZY_TLSH_FILE_SIZE) != 0)
+      why = "it could not be hashed";
+    else if (strcmp(hex, meta->sha256_hex) != 0)
+      why = "its content changed since the scan";
+  }
+  if (why)
+    fprintf(stderr,
+            "avd: quarantine restore: \"%s\" is restored without "
+            "set-uid/set-gid: %s\n",
+            dest, why);
+  return !why;
+}
+
 static const char *quarantine_restore(const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
@@ -5521,8 +5569,11 @@ static const char *quarantine_restore(const char *id) {
    * multi-component path buffers. */
   char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8];
   struct quarantine_meta meta;
+  char parent[PATH_MAX];
+  const char *base;
   struct stat st, qst;
   struct quarantine_hold hold;
+  bool setid;
 
   if (!quarantine_id_valid(id)) {
     return "invalid id";
@@ -5559,6 +5610,7 @@ static const char *quarantine_restore(const char *id) {
      * created, never a symlink planted at a predicted id. The fstat() +
      * S_ISREG check below is the second half of the same guard. */
     int qfd = open(dest, O_RDONLY | O_NOFOLLOW);
+    int pfd;
 
     if (qfd < 0) {
       return "quarantined file not found";
@@ -5569,17 +5621,37 @@ static const char *quarantine_restore(const char *id) {
       return "quarantined file is not a regular file - refusing to restore";
     }
 
+    /* Look the destination directory up now, before the inode is held:
+     * this can block for good on an unresponsive mount, and a scan may be
+     * waiting for the hold. */
+    base = strrchr(meta.original_path, '/');
+    base = base ? base + 1 : meta.original_path;
+    snprintf(parent, sizeof(parent), "%.*s",
+             (int)(base - meta.original_path), meta.original_path);
+    pfd = open(parent[0] ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) {
+      close(qfd);
+      return "original directory cannot be opened - recreate it first";
+    }
+
     /* No clobbering - if something already occupies the original path,
      * refuse rather than guess. Documented, narrow limitation: extend
      * later with an explicit alternate-destination argument if this
      * turns out to matter in practice. */
-    if (lstat(meta.original_path, &st) == 0) {
+    if (fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+      close(pfd);
       close(qfd);
       return "original path is occupied - move or remove it first";
     }
 
-    /* RENAME_NOREPLACE: close the lstat()-then-rename() TOCTOU window
-     * above. The lstat() check is only advisory - something can occupy
+    setid = (meta.original_mode & (S_ISUID | S_ISGID)) != 0;
+    if (setid && !restore_setid_ok(qfd, &meta, dest, &qst)) {
+      meta.original_mode &= ~(mode_t)(S_ISUID | S_ISGID);
+      setid = false;
+    }
+
+    /* RENAME_NOREPLACE: close the fstatat()-then-rename() TOCTOU window
+     * above. The fstatat() check is only advisory - something can occupy
      * meta.original_path between it and here - and a plain rename()
      * would silently clobber that occupant. renameat2() with
      * RENAME_NOREPLACE makes the kernel refuse (EEXIST) instead, so a
@@ -5589,20 +5661,33 @@ static const char *quarantine_restore(const char *id) {
      *
      * The inode is held from here until the mode is set. */
     if (!quarantine_inode_lock(&hold, &qst, true)) {
+      close(pfd);
       close(qfd);
       return "a scan is still quarantining a file - nothing was changed, "
              "try again";
     }
-    if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
-                  RENAME_NOREPLACE) != 0) {
+    /* Touched since restore_setid_ok(), by a scan or restore of another hard
+     * link or by its owner: what was checked may no longer be true. */
+    if (setid && (fstat(qfd, &st) != 0 ||
+                  st.st_ctim.tv_sec != qst.st_ctim.tv_sec ||
+                  st.st_ctim.tv_nsec != qst.st_ctim.tv_nsec)) {
+      quarantine_inode_unlock(&hold);
+      close(pfd);
+      close(qfd);
+      return "the quarantined file changed while it was being checked - it "
+             "is still quarantined, try again";
+    }
+    if (renameat2(AT_FDCWD, dest, pfd, base, RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
       quarantine_inode_unlock(&hold);
+      close(pfd);
       close(qfd);
       if (saved_errno == EEXIST)
         return "original path is occupied - move or remove it first";
       return "rename failed (different filesystem? check "
              "/var/lib/av-quarantine manually)";
     }
+    close(pfd);
 
     /* Only now, with the move committed: quarantine may have hard-linked
      * the original, so another link to this inode can still exist, and
@@ -6537,6 +6622,9 @@ int main(int argc, char **argv) {
     sigemptyset(&sa_ign.sa_mask);
     sa_ign.sa_flags = 0;
     sigaction(SIGPIPE, &sa_ign, NULL);
+    /* Sent, and fatal by default, if a file is opened for writing in the
+     * moment restore_setid_ok() has a lease on it. */
+    sigaction(SIGIO, &sa_ign, NULL);
   }
 
   if (av_tlsh_selftest() != 0) {
