@@ -119,6 +119,7 @@
 #include "wire_escape.h"
 #include "control_parse.h"
 #include "scanproc_harden.h"
+#include "daemon_caps.h"
 #include <pwd.h>
 #include <poll.h>
 
@@ -377,6 +378,29 @@ static int avd_scan_procs = 0;
 /* AVD_SCAN_PROCS_HARDEN=1: workers drop to an unprivileged uid, lose every
  * capability and run under a seccomp allowlist (scanproc_harden.h, #102). */
 static int avd_scan_procs_harden = 0;
+/* With AVD_SCAN_PROCS_HARDEN=1 the daemon also reduces its own
+ * capabilities (daemon_caps.h, #102): every thread to DC_KEEP as its
+ * first action, the main thread after its last privileged step. Set once
+ * in main() before any thread exists, read-only after. */
+static bool avd_caps_reduce = false;
+
+/* First statement of every thread avd starts. Capabilities are per
+ * thread, so a thread that skipped this would keep whatever its creator
+ * held - for threads started before the main thread's own reduction,
+ * full root. dc_preflight() in main() already showed this can succeed,
+ * so a failure here is a bug: exit rather than run a thread with more
+ * privilege than the hardened daemon promises. */
+static void avd_thread_reduce_caps(const char *who) {
+  if (!avd_caps_reduce)
+    return;
+  if (dc_apply(DC_KEEP) != 0) {
+    fprintf(stderr,
+            "avd: %s thread could not reduce its capabilities: %s - "
+            "exiting rather than run it with full root\n",
+            who, strerror(errno));
+    _exit(1);
+  }
+}
 
 /* nl_send_auto() touches `sock`'s internal sequence-number/port state,
  * which libnl does not guarantee is safe for concurrent callers - so
@@ -4731,6 +4755,7 @@ static void *scanproc_respawn_main(void *arg) {
   int tokens = SCANPROC_RESPAWN_BURST;
 
   (void)arg;
+  avd_thread_reduce_caps("respawn");
   prctl(PR_SET_NAME, "avd-respawn");
   clock_gettime(CLOCK_MONOTONIC, &last_refill);
 
@@ -5247,6 +5272,7 @@ static bool enqueue_scan_task(uint64_t reqid, uint32_t pid,
  * sent). */
 static void *scan_worker_main(void *arg) {
   (void)arg;
+  avd_thread_reduce_caps("scan");
 
   for (;;) {
     struct scan_task *task;
@@ -5667,9 +5693,11 @@ static void *fanexec_main(void *arg) {
    * whole records, and FAN_EVENT_OK() below stops at the last complete
    * one either way. */
   static const size_t bufsz = 8192;
-  char *buf = malloc(bufsz);
+  char *buf;
 
   (void)arg;
+  avd_thread_reduce_caps("fanotify responder");
+  buf = malloc(bufsz);
   if (!buf) {
     /* This thread never enters the loop below, so it is one fewer
      * responder for as long as avd lives - and if it was the only one,
@@ -6796,6 +6824,11 @@ static void *control_conn_main(void *arg) {
   bool is_root;
   ssize_t len;
 
+  /* Created by control_accept_main(), which already reduced: this
+   * inherits that and is a no-op, kept so no thread entry relies on
+   * who created it. */
+  avd_thread_reduce_caps("control connection");
+
   /* Bounds how long this connection's thread (and therefore its
    * AVD_CONTROL_MAX_CONNS slot) can be tied up on a single blocking
    * read()/write() call - read_line() below already treats any
@@ -7049,6 +7082,7 @@ static int start_control_socket(void) {
  * (interactive avctl/GUI use, not a hot path) and each one is brief. */
 static void *control_accept_main(void *arg) {
   (void)arg;
+  avd_thread_reduce_caps("control socket");
 
   while (atomic_load(&running)) {
     struct control_conn_ctx *ctx;
@@ -7405,6 +7439,22 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  /* Still no thread: check now, while refusing to start is cheap, that
+   * every thread will be able to reduce its capabilities later (it needs
+   * CAP_SETPCAP to shrink the bounding set, unless the service manager
+   * already did). Hardened mode only. */
+  if (avd_scan_procs_harden) {
+    if (dc_preflight(DC_KEEP) != 0) {
+      fprintf(stderr,
+              "avd: AVD_SCAN_PROCS_HARDEN=1 but avd cannot reduce its own "
+              "capabilities (%s): it needs CAP_SETPCAP, or a bounding set "
+              "already within the ones it keeps - refusing to start\n",
+              strerror(errno));
+      return 1;
+    }
+    avd_caps_reduce = true;
+  }
+
   /* Rules and corpora are loaded, and no thread exists yet: the only
    * point at which forking scan workers is safe (they inherit the
    * loaded state copy-on-write) and before the netlink socket exists,
@@ -7587,6 +7637,24 @@ int main(int argc, char **argv) {
     } else if (fanexec_fd < 0 &&
                __atomic_load_n(&scanproc_sup_loss_hold, __ATOMIC_SEQ_CST)) {
       scanproc_sup_loss_release();
+    }
+
+    /* fanexec_init() was the main thread's last privileged step
+     * (fanotify_init() and its marks need CAP_SYS_ADMIN); every other
+     * thread reduced itself when it started. From here the whole daemon
+     * holds DC_KEEP at most. A failure stops avd like a failed start. */
+    if (avd_caps_reduce && atomic_load(&running)) {
+      if (dc_apply(DC_KEEP) != 0) {
+        fprintf(stderr,
+                "avd: could not reduce the main thread's capabilities: %s - "
+                "shutting down rather than run with full root\n",
+                strerror(errno));
+        startup_failed = true;
+        atomic_store(&running, 0);
+      } else {
+        printf("avd: capabilities reduced to 0x%llx (hardened mode)\n",
+               (unsigned long long)DC_KEEP);
+      }
     }
 
     /* poll() first, then receive. nl_recvmsgs_default() cannot be

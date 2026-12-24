@@ -41,6 +41,7 @@
  *   - no args (PID 1): the actual init/test-runner logic below.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/reboot.h>
@@ -608,6 +609,79 @@ static char *drain_pipe(int fd) {
  * running: EOF on the pipe requires avd's write end to close, and
  * SIGTERM rather than SIGKILL because exit() is what flushes the
  * buffered stdout these branches are trying to print. */
+/* ---- helper for the hardened-daemon case (#102) ---- */
+
+/* What a hardened avd thread must hold: daemon_caps.h's DC_KEEP
+ * (CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, KILL, NET_ADMIN,
+ * SYS_PTRACE). Spelled out here rather than included, so a change to the
+ * daemon's list has to be made in this test as well. */
+#define HARDENED_AVD_CAPS 0x8103fULL
+
+/* 1 if every thread of `pid` has CapEff, CapPrm and CapBnd equal to
+ * `want`, no inheritable/ambient capabilities and NoNewPrivs set. On 0,
+ * `why` names the first thread and field that did not match. */
+static int avd_threads_reduced(pid_t pid, unsigned long long want, char *why,
+                               size_t n) {
+  char path[64];
+  DIR *d;
+  struct dirent *e;
+  int ntask = 0, ok = 1;
+
+  snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+  d = opendir(path);
+  if (!d) {
+    snprintf(why, n, "cannot open %s", path);
+    return 0;
+  }
+  while (ok && (e = readdir(d))) {
+    static const char *const keys[] = {"CapEff", "CapPrm", "CapBnd",
+                                       "CapInh", "CapAmb", "NoNewPrivs"};
+    char sp[96], line[256];
+    unsigned long long v[6];
+    int have = 0;
+    FILE *f;
+
+    if (e->d_name[0] == '.')
+      continue;
+    ntask++;
+    snprintf(sp, sizeof(sp), "/proc/%d/task/%.16s/status", (int)pid, e->d_name);
+    f = fopen(sp, "r");
+    if (!f)
+      continue; /* the thread just exited */
+    while (fgets(line, sizeof(line), f))
+      for (int k = 0; k < 6; k++) {
+        size_t kl = strlen(keys[k]);
+
+        if (!strncmp(line, keys[k], kl) && line[kl] == ':') {
+          v[k] = strtoull(line + kl + 1, NULL, k == 5 ? 10 : 16);
+          have |= 1 << k;
+        }
+      }
+    fclose(f);
+    if (have != 0x3f) {
+      snprintf(why, n, "task %.16s: status lacks a capability field", e->d_name);
+      ok = 0;
+    } else if (v[0] != want || v[1] != want || v[2] != want) {
+      snprintf(why, n, "task %.16s: CapEff=%llx CapPrm=%llx CapBnd=%llx, want %llx",
+               e->d_name, v[0], v[1], v[2], want);
+      ok = 0;
+    } else if (v[3] || v[4]) {
+      snprintf(why, n, "task %.16s: CapInh=%llx CapAmb=%llx, want 0", e->d_name,
+               v[3], v[4]);
+      ok = 0;
+    } else if (v[5] != 1) {
+      snprintf(why, n, "task %.16s: NoNewPrivs=%llu, want 1", e->d_name, v[5]);
+      ok = 0;
+    }
+  }
+  closedir(d);
+  if (ok && ntask < 2) {
+    snprintf(why, n, "only %d thread(s) - avd's threads are not up", ntask);
+    ok = 0;
+  }
+  return ok;
+}
+
 static void stop_avd(pid_t pid) {
   int code, sig;
 
@@ -3134,6 +3208,198 @@ int main(int argc, char *const argv[]) {
       umount2("/tmp/id_dev_a", MNT_DETACH);
       umount2("/tmp/id_dev_b", MNT_DETACH);
       outmsg("QEMU_TEST: daemon scan identity check passed\n");
+    }
+
+    /* ---- #102: a hardened avd, end to end, with its own capabilities
+     * reduced ----
+     *
+     * AVD_SCAN_PROCS_HARDEN=1 runs scans in unprivileged workers and
+     * reduces every avd thread to HARDENED_AVD_CAPS (daemon_caps.h). The
+     * unit test (tests/test_scanproc_harden.sh) shows each kept
+     * capability works on its own; only here does the whole chain run on
+     * reduced threads against a real av.ko: the gate's responder denying
+     * an exec (fanotify response, quarantine of the file), and av.ko's
+     * netlink request answered by a reduced scan thread through a
+     * hardened worker - that verdict is a GENL_ADMIN_PERM send, which
+     * needs the kept CAP_NET_ADMIN on the sending thread. A capability
+     * avd needs but no longer has shows up here as a missing denial or
+     * kill. */
+    {
+      const char *h_gate = "/tmp/hard_gate_malicious";
+      /* On the rootfs, not the marked /tmp: only av.ko's netlink path
+       * sees this exec, so its kill can only come from avd's verdict. */
+      const char *h_nl = "/hard_nl_malicious";
+      char h_why[256], h_line[160];
+      int h_pipe[2], h_waited = 0, h_denied = 0, h_reduced = 0;
+      int h_code, h_sig, h_killed = 0;
+      pid_t h_pid, h_child;
+      char *h_out;
+
+      /* Hardened workers run as `nobody`, which avd resolves with
+       * getpwnam(); this initramfs has no /etc of its own. */
+      if (mkdir("/etc", 0755) != 0 && errno != EEXIST)
+        die("mkdir /etc");
+      write_file("/etc/passwd", "root:x:0:0:root:/:/sbin/nologin\n"
+                                "nobody:x:65534:65534:nobody:/:/sbin/nologin\n");
+      write_file("/etc/group", "root:x:0:\nnogroup:x:65534:\n");
+
+      if (pipe(h_pipe) != 0)
+        die("pipe for hardened avd stdout");
+      h_pid = fork();
+      if (h_pid < 0)
+        die("fork hardened avd");
+      if (h_pid == 0) {
+        char *const av_argv[] = {(char *)"/avd", NULL};
+
+        close(h_pipe[0]);
+        if (dup2(h_pipe[1], 1) < 0)
+          _exit(120);
+        close(h_pipe[1]);
+        setenv("AVD_RULES_DIR", "/av-rules", 1);
+        setenv("AVD_CORPUS_FILE", "/av-corpus/fuzzy_hashes.txt", 1);
+        setenv("AVD_TLSH_CORPUS_FILE", "/av-corpus/tlsh_hashes.txt", 1);
+        setenv("AVD_QUARANTINE_DIR", "/tmp/av-quarantine", 1);
+        setenv("AVD_SOCK_PATH", "/tmp/avd-hard.sock", 1);
+        setenv("LD_LIBRARY_PATH",
+               "/lib:/usr/lib:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu",
+               1);
+        setenv("AVD_SCAN_PROCS", "2", 1);
+        setenv("AVD_SCAN_PROCS_HARDEN", "1", 1);
+        setenv("AVD_FANOTIFY_EXEC", "1", 1);
+        setenv("AVD_FANOTIFY_MARK", "/tmp", 1);
+        execv("/avd", av_argv);
+        _exit(121);
+      }
+      close(h_pipe[1]);
+
+      /* The gate denying an exec means avd is fully up: fanexec_init()
+       * is the main thread's last step before it reduces itself. */
+      while (h_waited < deadline_ms && !h_denied) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 200 * 1000 * 1000L};
+
+        if (waitpid(h_pid, &h_code, WNOHANG) == h_pid) {
+          outmsg("QEMU_TEST: FAIL: hardened avd exited during startup "
+                 "(status %d) - see its stderr above for the refusal\n",
+                 WIFEXITED(h_code) ? WEXITSTATUS(h_code) : -1);
+          outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
+          poweroff_now();
+          return 1;
+        }
+        write_file(h_gate, malicious_content);
+        exec_expect_failure(h_gate, &err, &killed);
+        if (!killed && err == EPERM)
+          h_denied = 1;
+        else {
+          nanosleep(&ts, NULL);
+          h_waited += 200;
+        }
+      }
+      if (!h_denied) {
+        outmsg("QEMU_TEST: FAIL: hardened avd's exec gate never denied %s "
+               "within %dms - a responder or scan thread may lack a "
+               "capability it needs\n",
+               h_gate, deadline_ms);
+        stop_avd(h_pid);
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
+        poweroff_now();
+        return 1;
+      }
+      if (stat(h_gate, &st) == 0) {
+        outmsg("QEMU_TEST: FAIL: hardened avd denied %s but did not "
+               "quarantine it - the quarantine path lacks a capability\n",
+               h_gate);
+        stop_avd(h_pid);
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
+        poweroff_now();
+        return 1;
+      }
+      outmsg("QEMU_TEST: hardened avd: gate denied and quarantined\n");
+
+      /* Every thread reduced. The main thread reduces right after the
+       * gate comes up, so give it a moment rather than racing it. */
+      for (int i = 0; i < 50 && !h_reduced; i++) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 100 * 1000 * 1000L};
+
+        h_reduced = avd_threads_reduced(h_pid, HARDENED_AVD_CAPS, h_why,
+                                        sizeof(h_why));
+        if (!h_reduced)
+          nanosleep(&ts, NULL);
+      }
+      if (!h_reduced) {
+        outmsg("QEMU_TEST: FAIL: hardened avd still has a thread with more "
+               "than its kept capabilities: %s\n",
+               h_why);
+        stop_avd(h_pid);
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
+        poweroff_now();
+        return 1;
+      }
+      outmsg("QEMU_TEST: hardened avd: every thread holds only %llx, with "
+             "NoNewPrivs\n",
+             HARDENED_AVD_CAPS);
+
+      /* av.ko's netlink path: the kill comes from avd's verdict. The
+       * child stays alive after its failed exec until it is killed (or
+       * 30 s pass), because av.ko only kills - and logs - a task that
+       * still exists, and a hardened round trip under emulation can take
+       * longer than run_and_wait()'s one second. */
+      write_file(h_nl, malicious_content);
+      if (chmod(h_nl, 0755) != 0)
+        die("chmod hardened netlink sample");
+      h_child = fork();
+      if (h_child < 0)
+        die("fork hardened netlink exec");
+      if (h_child == 0) {
+        char *const argv[] = {(char *)h_nl, NULL};
+        volatile char touch = h_nl[0];
+
+        (void)touch;
+        execv(h_nl, argv);
+        sleep(30);
+        _exit(127);
+      }
+      if (wait_for_exit(h_child, 40000, &h_code, &h_sig)) {
+        h_killed = (h_sig == SIGKILL);
+      } else {
+        kill(h_child, SIGKILL);
+        waitpid(h_child, NULL, 0);
+      }
+      snprintf(h_line, sizeof(h_line),
+               "event=detected action=kill type=daemon path=\"%s\"", h_nl);
+      if (!h_killed || !strstr(read_kernel_log(), h_line)) {
+        outmsg("QEMU_TEST: FAIL: av.ko did not kill %s on hardened avd's "
+               "verdict (killed=%d, '%s' %s in the kernel log) - a scan "
+               "thread could not send its verdict (CAP_NET_ADMIN?)\n",
+               h_nl, h_killed, h_line,
+               strstr(read_kernel_log(), h_line) ? "present" : "absent");
+        stop_avd(h_pid);
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
+        poweroff_now();
+        return 1;
+      }
+      outmsg("QEMU_TEST: hardened avd: netlink verdict killed the exec\n");
+
+      if (kill(h_pid, SIGTERM) != 0)
+        die("kill(hardened avd, SIGTERM)");
+      if (!wait_for_exit(h_pid, 15000, &h_code, &h_sig) || h_sig ||
+          h_code != 0) {
+        outmsg("QEMU_TEST: FAIL: hardened avd did not shut down cleanly "
+               "(code=%d sig=%d) - its shutdown path lacks a capability\n",
+               h_code, h_sig);
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
+        poweroff_now();
+        return 1;
+      }
+      h_out = drain_pipe(h_pipe[0]);
+      close(h_pipe[0]);
+      if (!strstr(h_out, "capabilities reduced to 0x8103f")) {
+        outmsg("QEMU_TEST: FAIL: hardened avd never logged its capability "
+               "reduction\n");
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", h_out);
+        poweroff_now();
+        return 1;
+      }
+      outmsg("QEMU_TEST: hardened daemon capability check passed\n");
     }
   }
 

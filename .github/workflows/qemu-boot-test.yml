@@ -475,6 +475,18 @@ jobs:
                  "cases against avd were not exercised."
             exit 1
           fi
+          # Issue #102: a hardened avd (AVD_SCAN_PROCS_HARDEN=1) with
+          # every thread reduced to its kept capabilities still denies
+          # and quarantines through the exec gate, gets av.ko's netlink
+          # verdict through, and shuts down cleanly. The only run of
+          # the reduced daemon against a real av.ko.
+          if ! grep -q "QEMU_TEST: hardened daemon capability check passed" \
+               serial.log; then
+            echo "::error::init reported PASS but the hardened daemon" \
+                 "capability case (#102) never printed its marker - the" \
+                 "reduced-capability avd was not exercised end to end."
+            exit 1
+          fi
 
       - name: Upload serial console log
         if: always()
