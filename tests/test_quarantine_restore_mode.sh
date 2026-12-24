@@ -57,7 +57,9 @@ for sym in 'struct quarantine_hold {' \
            'static bool quarantine_inode_lock(' \
            'static void quarantine_inode_unlock(' \
            'static void quarantine_scanned(' \
-           'struct quarantine_meta {' 'static int restore_owner_and_mode(' \
+           'struct quarantine_meta {' 'struct restore_outcome {' \
+           'static int restore_owner_and_mode(' \
+           'static void log_restore_outcome(' \
            'struct quarantine_claim {' \
            'static struct quarantine_claim *quarantine_claims;' \
            'static pthread_mutex_t quarantine_claims_lock' \
@@ -137,6 +139,9 @@ static int fstat_errno;
 static bool foreign_inode; /* pretend somebody else owns the file */
 static bool slow_held_fstat; /* time runs out in fstat() with the hold held */
 static bool any_held(void);
+/* Calls made with an inode still held after its mode was set. */
+static bool mode_set;
+static int late_held_fstats;
 static int spy_fstat(int fd, struct stat *st) {
   int rc;
 
@@ -145,6 +150,7 @@ static int spy_fstat(int fd, struct stat *st) {
     return -1;
   }
   rc = fstat(fd, st);
+  late_held_fstats += mode_set && any_held();
   if (slow_held_fstat && any_held())
     restore_max_secs = 0;
   if (rc == 0 && foreign_inode)
@@ -244,6 +250,7 @@ static int spy_fchmod(int fd, mode_t mode) {
     errno = fchmod_errno;
     return -1;
   }
+  mode_set = true;
   return fchmod(fd, drop_setgid ? mode & ~(mode_t)S_ISGID : mode);
 }
 static bool fake_fchown;
@@ -372,6 +379,7 @@ static mode_t mode_of(int fd) {
 static mode_t restored(const char *dir, const char *name, mode_t want,
                        uid_t uid, gid_t gid, int *rc) {
   struct quarantine_meta m;
+  struct restore_outcome outcome;
   int fd = fresh(dir, name);
   mode_t got;
 
@@ -380,7 +388,8 @@ static mode_t restored(const char *dir, const char *name, mode_t want,
   m.original_mode = want;
   m.original_uid = uid;
   m.original_gid = gid;
-  *rc = restore_owner_and_mode(fd, &m, name);
+  *rc = restore_owner_and_mode(fd, &m, &outcome);
+  log_restore_outcome(fd, &m, name, &outcome);
   got = mode_of(fd);
   close(fd);
   return got;
@@ -540,7 +549,7 @@ int main(int argc, char **argv) {
         [PLAIN] = {0640, 0640, "changed, no set-uid/set-gid: 0640 kept"},
     };
 
-    held_lookups = hashed_held = unheld_chowns = 0;
+    held_lookups = hashed_held = unheld_chowns = late_held_fstats = 0;
     for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) {
       char entry[PATH_MAX];
       struct stat st;
@@ -567,6 +576,7 @@ int main(int argc, char **argv) {
       fake_fchown = i == FOREIGN_META; /* so that it cannot fail */
       cur_meta.original_uid = i == FOREIGN_META ? me + 1 : me;
       slow_held_fstat = i == SLOW;
+      mode_set = false;
       cmd_quarantine_restore(-1, "e");
       touch_after_hash = foreign_inode = fake_fchown = false;
       slow_held_fstat = false;
@@ -591,6 +601,7 @@ int main(int argc, char **argv) {
     check(!held_lookups && !hashed_held,
           "restore looks up no path and hashes nothing with the inode held");
     check(!unheld_chowns, "  and changes no owner without holding it");
+    check(!late_held_fstats, "  and lets go once the mode is set");
   }
 
   /* The scan side: quarantines with the inode held, or with every inode
@@ -678,6 +689,60 @@ int main(int argc, char **argv) {
     check(rc == 0 && got == 0755 && strstr(buf, "x%0Aavd: FORGED") &&
               strchr(buf, '\n') == buf + strlen(buf) - 1,
           "mode-mismatch warning escapes a newline in the filename");
+  }
+
+  /* So is every other line, whatever the entry's own name holds: a restore
+   * whose chown and chmod fail, one without set-uid, then a DELETE. */
+  {
+    static const char id[] = "i\r\navd: FORGED";
+    static const char esc[] = "\"%s/i%%0D%%0Aavd: FORGED.quarantined\"";
+    char log[PATH_MAX], entry[PATH_MAX], want[PATH_MAX + 64], buf[8192];
+    int out = dup(STDOUT_FILENO), err = dup(STDERR_FILENO), lfd;
+    int lines = 0, names = 0;
+    ssize_t n;
+
+    snprintf(log, sizeof(log), "%s/log", dir);
+    snprintf(want, sizeof(want), esc, dir);
+    snprintf(entry, sizeof(entry), "%s.quarantined", id);
+    fflush(stdout);
+    lfd = open(log, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600);
+    if (out < 0 || err < 0 || lfd < 0 || dup2(lfd, STDOUT_FILENO) < 0 ||
+        dup2(lfd, STDERR_FILENO) < 0)
+      return 2;
+    strcpy(cur_meta.sha256_hex, EMPTY_SHA256);
+    cur_meta.original_mode = 04755;
+    for (int i = 0; i < 3; i++) {
+      unlink(cur_meta.original_path);
+      fd = fresh(dir, entry);
+      if (fchmod(fd, 0400) != 0)
+        return 2;
+      close(fd);
+      if (i == 1)
+        cur_meta.sha256_hex[0] = '\0'; /* set-uid is refused, and logged */
+      fchown_errno = i == 0 ? EPERM : 0;
+      fchmod_errno = i == 0 ? EIO : 0;
+      if (i < 2)
+        cmd_quarantine_restore(-1, id);
+      else
+        cmd_quarantine_delete(-1, id);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    dup2(out, STDOUT_FILENO);
+    dup2(err, STDERR_FILENO);
+    n = pread(lfd, buf, sizeof(buf) - 1, 0);
+    buf[n > 0 ? n : 0] = '\0';
+    for (const char *p = buf; (p = strchr(p, '\n')); p++)
+      lines++;
+    for (const char *p = buf; (p = strstr(p, want)); p++)
+      names++;
+    snprintf(what, sizeof(what),
+             "restore and delete log lines escape the entry's name "
+             "(%d lines, %d names, want 5)", lines, names);
+    check(lines == 5 && names == 5 && !strchr(buf, '\r'), what);
+    check(strstr(buf, "(set it to 0755 by hand") != NULL,
+          "after a failed chown and chmod the log gives the mode without "
+          "set-uid");
   }
 
   printf("quarantine restore mode: %s\n", fails ? "FAILED" : "all passed");

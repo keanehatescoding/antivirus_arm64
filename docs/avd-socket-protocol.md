@@ -113,11 +113,17 @@ and avctl); the GUI mirrors the decode side in
 stripped (exactly what `QUARANTINE LIST` returns in its first field) -
 not a path, must not contain `/`.
 
-`OK` to `QUARANTINE RESTORE` means the file is back at its original path. (The
-directory is looked up when the restore starts. If someone moves or replaces it
-before the restore is done, the file is in the moved one.) A move that has
-started is not called off, so on a stalled filesystem it can still finish after
-the client gave up waiting. Check the owner and mode in these cases:
+`OK` to `QUARANTINE RESTORE` means the file is back in its original directory,
+as looked up when the restore started. If someone moves or replaces that
+directory before the restore is done, the file is in the moved one, not at the
+original path. A move that has started is not called off, so on a stalled
+filesystem it can still finish after the client gave up waiting.
+
+If the reply is `ERR file was moved back to its original path, but setting its
+mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
+from the metadata file, which may have set-uid/set-gid bits that avd withheld.
+
+After an `OK`, check the owner and mode in these cases:
 
 - **Set-uid/set-gid.** These bits come back only on a file owned by root
   (avd's own user) that is unchanged since the scan (same SHA-256) and that no
