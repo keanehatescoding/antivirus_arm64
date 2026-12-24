@@ -110,7 +110,8 @@ strip_c_comments() {
             } else if (match(line, /^("([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047)/)) {
                 out = out substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
             } else if (substr(line, 1, 2) == "/*") {
-                line = substr(line, 3); in_c = 1
+                # A comment counts as a space: return/**/x is not returnx.
+                out = out " "; line = substr(line, 3); in_c = 1
             } else if (substr(line, 1, 2) == "//") {
                 break
             } else {
@@ -200,12 +201,14 @@ a("/* not // a \" comment"); /* gone */ b('"'); // gone "too"
 c('\''); /* gone "
 still gone */ d("*/"); e("one \
 /* two"); f();
+return/**/x;
 EOF
 )"
 STRIP_WANT="$(cat <<'EOF'
-a("/* not // a \" comment");  b('"');
+a("/* not // a \" comment");   b('"');
 c('\'');
  d("*/"); e("one /* two"); f();
+return x;
 EOF
 )"
 if [ "$(strip_c_comments <<<"$STRIP_IN" | sed 's/ *$//')" = "$STRIP_WANT" ]; then
@@ -716,9 +719,9 @@ timeout_clamp_ok() {
     # The floor and cap do not notice a wrong unit (/ 100 for / 1000), so
     # the calculation has to be there as written, from the guard's return
     # to the floor with nothing in between.
-    [[ "$(tr -s '[:space:]' ' ' <<<"$TIMEOUT_FN_BODY")" == *"$TIMEOUT_CALC"* ]] || return 1
+    [[ "$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr -s '[:space:]' ' ')" == *"$TIMEOUT_CALC"* ]] || return 1
     # The clamped value is what is returned.
-    grep -qE 'return (\(int\))?secs;' <<<"$TIMEOUT_CLAMP"
+    grep -qE 'return (\(int\))?secs;' <<<"$(strip_c_strings <<<"$TIMEOUT_CLAMP")"
 }
 if [ "$YARA_TIMEOUT_ARG" = "SCAN_TIMEOUT_SECS" ]; then
     fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
