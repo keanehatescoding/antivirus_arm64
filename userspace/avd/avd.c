@@ -480,37 +480,42 @@ static size_t verdict_history_next;
 static uint64_t verdict_history_next_id = 1;
 static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Serialises the two operations that change a quarantined inode's mode:
+/* Keeps the two operations that change a quarantined inode's mode apart:
  * quarantine_file() (scan workers), and cmd_quarantine_restore() (control
  * threads) from its rename to its fchmod(). Without it, a scan that opens
  * the file as restore publishes it could lock it down again only for the
  * restore's late fchmod() to undo that, or could record the interim mode
  * 0000 as the file's original one.
  *
- * Per inode, not one lock for all: quarantining can mean a slow copy and
- * sync, and a worker with a verdict on some other file must not miss its
- * reply deadline waiting for that. Each holder is on its caller's stack,
- * linked in while it owns the inode; quarantine_holds_lock only guards the
- * list and is never held across file I/O. */
+ * Quarantining can mean a slow copy and sync, and a worker must not miss
+ * its verdict's reply deadline waiting for someone else's. So the hold is
+ * per inode, and scans share it: only a restore excludes others, and it
+ * holds the inode for a rename, a chown and a chmod, never for a copy. The
+ * long wait falls on the restore, which has no deadline. Each holder is on
+ * its caller's stack, linked in while it owns the inode;
+ * quarantine_holds_lock only guards the list and is never held across file
+ * I/O. */
 struct quarantine_hold {
   struct quarantine_hold *next;
   dev_t dev;
   ino_t ino;
+  bool restore; /* exclusive; scans share the inode with each other */
 };
 static struct quarantine_hold *quarantine_holds;
 static pthread_mutex_t quarantine_holds_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t quarantine_holds_cv = PTHREAD_COND_INITIALIZER;
 
 static void quarantine_inode_lock(struct quarantine_hold *h,
-                                  const struct stat *st) {
+                                  const struct stat *st, bool restore) {
   struct quarantine_hold *o;
 
   h->dev = st->st_dev;
   h->ino = st->st_ino;
+  h->restore = restore;
   pthread_mutex_lock(&quarantine_holds_lock);
   for (;;) {
     for (o = quarantine_holds; o; o = o->next)
-      if (o->dev == h->dev && o->ino == h->ino)
+      if (o->dev == h->dev && o->ino == h->ino && (o->restore || restore))
         break;
     if (!o)
       break;
@@ -2057,7 +2062,7 @@ static int unlink_original_pinned(const char *path, const struct stat *want) {
  */
 static void quarantine_file(int fd, const char *path, const char *rule_name,
                             const char *sha256_hex) {
-  /* The caller holds quarantine_inode_lock() on fd's inode. */
+  /* Called through quarantine_scanned(), which holds fd's inode. */
   /* `name` is the entry created through the pinned quarantine dirfd
    * (linkat/copy/chmod/cleanup AND the "<name>.meta" sidecar all go
    * through it - #64 item 1, so the validated directory and the used
@@ -2226,6 +2231,32 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
     break;
   }
   close(qdirfd);
+}
+
+/* A scan's quarantine step: quarantine_file() with fd's inode held, so it
+ * cannot overlap a restore of the same file. If the inode cannot be
+ * identified (a network or FUSE filesystem can fail fstat() on an open
+ * fd), a restore of it could not be ruled out, so leave the file where it
+ * is. The verdict still goes out either way. */
+static void quarantine_scanned(int fd, const char *path, const char *rule_name,
+                               const char *sha256_hex) {
+  struct quarantine_hold hold;
+  struct stat st;
+
+  if (fstat(fd, &st) != 0) {
+    int saved_errno = errno;
+    /* Escaped for the log: the name may hold CR/LF. */
+    char esc_path[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
+
+    if (wire_escape(path, esc_path, sizeof(esc_path)) != 0)
+      snprintf(esc_path, sizeof(esc_path), "?");
+    fprintf(stderr, "avd: not quarantining \"%s\": fstat failed: %s\n",
+            esc_path, strerror(saved_errno));
+    return;
+  }
+  quarantine_inode_lock(&hold, &st, false);
+  quarantine_file(fd, path, rule_name, sha256_hex);
+  quarantine_inode_unlock(&hold);
 }
 
 struct scan_result {
@@ -3959,18 +3990,8 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
     scan_malicious++;
   pthread_mutex_unlock(&scan_metrics_lock);
 
-  if (out->verdict == AV_VERDICT_MALICIOUS) {
-    struct quarantine_hold hold;
-    struct stat qst;
-
-    /* fstat() on an open fd does not fail in practice; if it ever did,
-     * all such files would share one key, which only costs waiting. */
-    if (fstat(fd, &qst) != 0)
-      memset(&qst, 0, sizeof(qst));
-    quarantine_inode_lock(&hold, &qst);
-    quarantine_file(fd, path, out->rule_name, out->sha256_hex);
-    quarantine_inode_unlock(&hold);
-  }
+  if (out->verdict == AV_VERDICT_MALICIOUS)
+    quarantine_scanned(fd, path, out->rule_name, out->sha256_hex);
 
   /* No verdict was produced, so there is nothing to record: history
    * would otherwise show CLEAN for a file nobody examined. */
@@ -5490,7 +5511,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * its sidecar in place for manual recovery.
      *
      * The inode is held from here until the mode is set. */
-    quarantine_inode_lock(&hold, &qst);
+    quarantine_inode_lock(&hold, &qst, true);
     if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
                   RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
