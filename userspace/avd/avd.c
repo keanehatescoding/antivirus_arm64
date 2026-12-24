@@ -504,9 +504,10 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  *
  * A restore gives up after QUARANTINE_RESTORE_WAIT_SECS, well inside avctl's
  * 30 s reply timeout: otherwise the client reports a failure and the restore
- * still happens later, unseen. For the same reason it does not move the file
- * once QUARANTINE_RESTORE_MAX_SECS have gone by in all, which a slow mount or
- * hashing a large file can take. */
+ * still happens later, unseen. For the same reason it does not start to move
+ * the file once QUARANTINE_RESTORE_MAX_SECS have gone by in all, which a slow
+ * mount or hashing a large file can take. A move already started cannot be
+ * called off, however long the filesystem takes over it. */
 #define QUARANTINE_RESTORE_WAIT_SECS 10
 #define QUARANTINE_RESTORE_MAX_SECS 25
 struct quarantine_hold {
@@ -5671,13 +5672,6 @@ static const char *quarantine_restore(const char *id) {
       return "a scan is still quarantining a file - nothing was changed, "
              "try again";
     }
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (now.tv_sec - start.tv_sec >= QUARANTINE_RESTORE_MAX_SECS) {
-      quarantine_inode_unlock(&hold);
-      close(pfd);
-      close(qfd);
-      return "the restore took too long - nothing was changed, try again";
-    }
     /* Touched since restore_setid_ok(), by a scan or restore of another hard
      * link: what was checked may no longer be true. */
     if (setid && (fstat(qfd, &st) != 0 ||
@@ -5688,6 +5682,14 @@ static const char *quarantine_restore(const char *id) {
       close(qfd);
       return "the quarantined file changed while it was being checked - it "
              "is still quarantined, try again";
+    }
+    /* Last, so that a slow call above counts too. */
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - start.tv_sec >= QUARANTINE_RESTORE_MAX_SECS) {
+      quarantine_inode_unlock(&hold);
+      close(pfd);
+      close(qfd);
+      return "the restore took too long - nothing was changed, try again";
     }
     if (renameat2(AT_FDCWD, dest, pfd, base, RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
