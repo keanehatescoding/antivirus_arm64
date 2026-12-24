@@ -93,6 +93,9 @@ extract_c_func() { # $1 = file, $2 = function name
 # "must not contain" check false-positives on prose, and - worse - a
 # "must contain" check could pass on a comment while the code that was
 # supposed to do the thing had been deleted.
+#
+# Comment delimiters inside a string or character literal are text: a
+# message containing "/*" must not hide the code after it.
 strip_c_comments() {
     awk '
     {
@@ -100,15 +103,18 @@ strip_c_comments() {
         while (length(line) > 0) {
             if (in_c) {
                 idx = index(line, "*/")
-                if (idx == 0) { line = "" }
-                else { line = substr(line, idx + 2); in_c = 0 }
+                if (idx == 0) break
+                line = substr(line, idx + 2); in_c = 0
+            } else if (match(line, /^("([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047)/)) {
+                out = out substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+            } else if (substr(line, 1, 2) == "/*") {
+                line = substr(line, 3); in_c = 1
+            } else if (substr(line, 1, 2) == "//") {
+                break
             } else {
-                idx = index(line, "/*")
-                if (idx == 0) { out = out line; line = "" }
-                else { out = out substr(line, 1, idx - 1); line = substr(line, idx + 2); in_c = 1 }
+                out = out substr(line, 1, 1); line = substr(line, 2)
             }
         }
-        sub(/\/\/.*/, "", out)
         print out
     }'
 }
@@ -180,6 +186,27 @@ c_depths() {
         }
     }'
 }
+
+# Everything below reads avd.c through strip_c_comments(), so check it first.
+section "comment stripper"
+STRIP_IN="$(cat <<'EOF'
+a("/* not // a \" comment"); /* gone */ b('"'); // gone "too"
+c('\''); /* gone "
+still gone */ d("*/");
+EOF
+)"
+STRIP_WANT="$(cat <<'EOF'
+a("/* not // a \" comment");  b('"');
+c('\'');
+ d("*/");
+EOF
+)"
+if [ "$(strip_c_comments <<<"$STRIP_IN" | sed 's/ *$//')" = "$STRIP_WANT" ]; then
+    pass "strip_c_comments() removes comments and keeps literals that look like them"
+else
+    fail "strip_c_comments() mangles code or keeps comments - the checks below cannot be trusted"
+    strip_c_comments <<<"$STRIP_IN" | sed 's/^/      /'
+fi
 
 # --- part 1: the invariant that is the entire point of the redesign ---
 
@@ -605,6 +632,8 @@ timeout_clamp_ok() {
     timeout_guarded_once '^[ \t]*if \(!scanproc_child_mode \|\| !scanproc_child_have_deadline\)[ \t]*$' \
         '^[ \t]*return avd_scan_timeout_secs;[ \t]*$' || return 1
     [ "$(grep -oE '\<return\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" | wc -l)" -eq 2 ] || return 1
+    # No goto: it could jump past the floor or the cap to the final return.
+    ! grep -qE '\<goto\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" || return 1
     # Floor and cap: each once, unconditional, with its assignment.
     timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$' || return 1
     timeout_guarded_once '^[ \t]*if \(secs > avd_scan_timeout_secs\)[ \t]*$' \
