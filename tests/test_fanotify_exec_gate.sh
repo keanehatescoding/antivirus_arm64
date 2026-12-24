@@ -159,7 +159,8 @@ incomplete_sites() {
 }
 # Rest of the C block that contains the first line matching the fixed
 # string $1, from that line to just before the brace that closes it.
-# Empty when no line matches.
+# Empty when no line matches, or when that same line closes the block: the
+# caller must not take what is left of it for the whole block.
 c_rest_of_block() {
     CRB_PAT="$1" awk "$AWK_CODE"'
     BEGIN { pat = ENVIRON["CRB_PAT"] }
@@ -169,9 +170,12 @@ c_rest_of_block() {
         for (c = 1; c <= length(s); c++) {
             ch = substr(s, c, 1)
             if (ch == "{") d++
-            else if (ch == "}" && --d < 0) exit
+            else if (ch == "}" && --d < 0) {
+                if (seen) print substr(s, 1, c - 1)
+                exit
+            }
         }
-        print
+        print; seen = 1
     }'
 }
 # Brace depth before each line ("depth<TAB>line"), string literals
@@ -224,6 +228,15 @@ if [ "$(c_rest_of_block start <<<"$BLOCK_IN" | incomplete_sites | wc -l)" -eq 1 
     pass "block and assignment matching ignores string and character literals"
 else
     fail "block and assignment matching reads literals as code - the checks below cannot be trusted"
+fi
+
+# Code on the closing brace's own line still belongs to the block.
+CLOSE_IN="$(printf '%s\n' 'if (x) {' 'start();' 'r->incomplete = true; }' 'after();')"
+if [ "$(c_rest_of_block start <<<"$CLOSE_IN" | incomplete_sites)" = "start(); => r->incomplete = true;" ] \
+    && [ -z "$(c_rest_of_block start <<<'  } else { start(); }')" ]; then
+    pass "block matching keeps the code before a closing brace"
+else
+    fail "block matching drops code before a closing brace - the checks below cannot be trusted"
 fi
 
 # --- part 1: the invariant that is the entire point of the redesign ---
@@ -633,9 +646,14 @@ count_secs_writes() {
 # "if (0)"), with a line matching ERE $2 next.
 timeout_guarded_once() {
     # Patterns through the environment: awk -v would eat their backslashes.
-    TG_COND="$1" TG_BODY="$2" awk -F'\t' '
+    TG_COND="$1" TG_BODY="$2" awk '
     BEGIN { cond = ENVIRON["TG_COND"]; body = ENVIRON["TG_BODY"] }
-    { d[NR] = $1; l[NR] = $2 }
+    # Split at the first tab only: the source line may be tab-indented. Its
+    # own tabs become spaces, as BusyBox awk reads no \t in cond and body.
+    {
+        t = index($0, "\t"); d[NR] = substr($0, 1, t - 1)
+        l[NR] = substr($0, t + 1); gsub(/\t/, " ", l[NR])
+    }
     END {
         for (i = 1; i <= NR; i++) if (l[i] ~ cond) { n++; at = i }
         if (n != 1 || d[at] != 1 || l[at + 1] !~ body) exit 1
@@ -643,6 +661,16 @@ timeout_guarded_once() {
         if (j < 1 || l[j] !~ /[;{}][ \t]*$/) exit 1
     }' <<<"$TIMEOUT_DEPTHS"
 }
+# A tab-indented floor counts, but not under a tab-indented "if (0)".
+tab_floor_ok() { # $1 = line above the floor
+    TIMEOUT_DEPTHS="$(printf '%s\n' '{' "$1" $'\tif (secs < 1)' $'\t\tsecs = 1;' '}' | c_depths)" \
+        timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$'
+}
+if tab_floor_ok $'\tf();' && ! tab_floor_ok $'\tif (0)'; then
+    pass "the timeout check reads tab-indented lines"
+else
+    fail "the timeout check misreads tab-indented lines - the check below cannot be trusted"
+fi
 timeout_clamp_ok() {
     # The in-process / no-deadline guard returns the tunable, and that is
     # the only return of it: an earlier one would skip the deadline
