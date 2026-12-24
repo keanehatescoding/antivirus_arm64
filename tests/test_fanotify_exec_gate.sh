@@ -119,8 +119,9 @@ strip_c_strings() {
 }
 # One line per real "->incomplete = true;" / ".incomplete = true;" in a
 # comment-stripped C body on stdin (string literals do not count), giving
-# the statement or condition just before it - the site's identity - with
-# whitespace collapsed. Two sites behind the same statement print it
+# the site's identity: the statement or condition just before it, " => ",
+# and the assignment's own line, so that a condition added on either one
+# shows. Whitespace is collapsed. Two assignments on one line print it
 # twice.
 incomplete_sites() {
     awk '
@@ -143,7 +144,7 @@ incomplete_sites() {
                 if (!first && t ~ /[;{}:]$/) break
                 a = trim(raw[j]) (a == "" ? "" : " " a); first = 0; j--
             }
-            for (k = 0; k < n; k++) print a
+            for (k = 0; k < n; k++) print a " => " trim(raw[i])
         }
     }'
 }
@@ -447,25 +448,25 @@ if [ -z "$SCAN_BODY" ]; then
     # "must not contain" checks pass on nothing.
     fail "scan_core() not found in avd.c - the checks below would be vacuous"
 fi
-# The fail-open sites, each named by the statement just before it (see
-# incomplete_sites()). A list, not a count: a site removed and another
+# The fail-open sites, each named by the statement just before it and
+# the line that sets the flag (see incomplete_sites()). A list, not a count: a site removed and another
 # added keeps the count but not the list, and a string literal holding
 # the text is not a site. A change that adds, removes or rewords a
 # fail-open path on purpose updates this list in the same commit.
 EXPECTED_INCOMPLETE_SITES="$(cat <<'SITES'
-fprintf(stderr, "avd: sha256 of \"%s\" failed - hash unavailable\n", path);
-if (!compiled_rules) {
-fprintf(stderr, "avd: lseek(\"%s\", SEEK_SET) before YARA scan failed: " "%s - failing open\n", path, strerror(errno));
-fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)owner_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE);
-fprintf(stderr, "avd: fstat(\"%s\") before YARA scan failed: %s - " "failing open\n", path, strerror(errno));
-fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)yara_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE);
-fprintf(stderr, "avd: YARA snapshot budget exhausted - " "skipping YARA scan of \"%s\" (%zu bytes), failing open\n", path, scan_len);
-fprintf(stderr, "avd: malloc(%zu) for YARA scan of \"%s\" failed - " "failing open\n", scan_len, path);
-if (fstat(fd, &yara_st) != 0 || yara_st.st_size != 0)
-fprintf(stderr, "avd: yr_rules_scan_mem(\"%s\") failed: error %d\n", path, ret);
-fprintf(stderr, "avd: YARA scan of \"%s\" raced a file change " "(scanned %zu of %zu bytes) - marking incomplete\n", path, total, scan_len);
-fprintf(stderr, "avd: fuzzy hash of \"%s\" failed\n", path);
-fprintf(stderr, "avd: TLSH hash of \"%s\" failed\n", path);
+fprintf(stderr, "avd: sha256 of \"%s\" failed - hash unavailable\n", path); => out->incomplete = true;
+if (!compiled_rules) { => out->incomplete = true;
+fprintf(stderr, "avd: lseek(\"%s\", SEEK_SET) before YARA scan failed: " "%s - failing open\n", path, strerror(errno)); => out->incomplete = true;
+fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)owner_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE); => out->incomplete = true;
+fprintf(stderr, "avd: fstat(\"%s\") before YARA scan failed: %s - " "failing open\n", path, strerror(errno)); => out->incomplete = true;
+fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)yara_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE); => out->incomplete = true;
+fprintf(stderr, "avd: YARA snapshot budget exhausted - " "skipping YARA scan of \"%s\" (%zu bytes), failing open\n", path, scan_len); => out->incomplete = true;
+fprintf(stderr, "avd: malloc(%zu) for YARA scan of \"%s\" failed - " "failing open\n", scan_len, path); => out->incomplete = true;
+if (fstat(fd, &yara_st) != 0 || yara_st.st_size != 0) => out->incomplete = true;
+fprintf(stderr, "avd: yr_rules_scan_mem(\"%s\") failed: error %d\n", path, ret); => out->incomplete = true;
+fprintf(stderr, "avd: YARA scan of \"%s\" raced a file change " "(scanned %zu of %zu bytes) - marking incomplete\n", path, total, scan_len); => out->incomplete = true;
+fprintf(stderr, "avd: fuzzy hash of \"%s\" failed\n", path); => out->incomplete = true;
+fprintf(stderr, "avd: TLSH hash of \"%s\" failed\n", path); => out->incomplete = true;
 SITES
 )"
 ACTUAL_INCOMPLETE_SITES="$(incomplete_sites <<<"$SCAN_BODY")"
@@ -562,7 +563,12 @@ fi
 # after it may touch secs again, and the function must return secs.
 # The one-second floor before it is held the same way: 0 would hand
 # YARA "no timeout at all" (see the tunable check below).
-YARA_TAIL="$(grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" || true)"
+# The timeout is compared as a whole argument, not searched for a name:
+# "avd_scan_timeout_secs - avd_scan_timeout_secs" is 0 and still contains
+# it. More than one such call gives several lines, which match neither.
+YARA_TIMEOUT_ARG="$(strip_c_strings <<<"$SCAN_BODY" | tr -s '[:space:]' ' ' \
+    | grep -oE 'yara_callback, &ctx, [^;]*;' \
+    | sed -E 's/^yara_callback, &ctx, //; s/ ?\) ?;$//' || true)"
 TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
 TIMEOUT_DEPTHS="$(c_depths <<<"$TIMEOUT_FN_BODY")"
 # Everything from the floor's / the cap's condition to the end of the
@@ -615,11 +621,11 @@ timeout_clamp_ok() {
     # The clamped value is what is returned.
     grep -qE 'return (\(int\))?secs;' <<<"$TIMEOUT_CLAMP"
 }
-if grep -q 'SCAN_TIMEOUT_SECS)' <<<"$YARA_TAIL"; then
+if [ "$YARA_TIMEOUT_ARG" = "SCAN_TIMEOUT_SECS" ]; then
     fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
-elif grep -q 'avd_scan_timeout_secs' <<<"$YARA_TAIL"; then
+elif [ "$YARA_TIMEOUT_ARG" = "avd_scan_timeout_secs" ]; then
     pass "scan_core() scans under the tunable budget, not the compiled-in default"
-elif grep -q 'scan_yara_timeout_secs()' <<<"$YARA_TAIL" \
+elif [ "$YARA_TIMEOUT_ARG" = "scan_yara_timeout_secs()" ] \
     && timeout_clamp_ok \
     && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
     pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), clamped to [1, tunable])"
