@@ -504,8 +504,11 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  *
  * A restore gives up after QUARANTINE_RESTORE_WAIT_SECS, well inside avctl's
  * 30 s reply timeout: otherwise the client reports a failure and the restore
- * still happens later, unseen. */
+ * still happens later, unseen. For the same reason it does not move the file
+ * once QUARANTINE_RESTORE_MAX_SECS have gone by in all, which a slow mount or
+ * hashing a large file can take. */
 #define QUARANTINE_RESTORE_WAIT_SECS 10
+#define QUARANTINE_RESTORE_MAX_SECS 25
 struct quarantine_hold {
   struct quarantine_hold *next;
   dev_t dev;
@@ -5521,25 +5524,24 @@ static void quarantine_claimed(int fd, const char *id,
  * writing before it was locked down still can, also through a mapping, which
  * does not clear set-uid the way write() does.
  *
- * The file must be locked down and avd's own, so that nobody else can open
- * it or chmod it. (An fchown() this early costs nothing: the sidecar has the
- * owner, and a copied entry is avd's anyway.) A read lease is then granted
- * only if no writer is left. It is a probe, dropped again at once.
+ * The file must be locked down, and both owned and to be owned by avd's own
+ * user (root): any other owner could chmod it and write to it again, up to
+ * the final fchmod(). It is not chowned here to get around that, as another
+ * link to the same inode may be in the middle of its own restore. A read
+ * lease is then granted only if no writer is left. It is a probe, dropped
+ * again at once.
  *
  * Reads the whole file, so call it without holding the inode. *st gets the
  * state that was checked; if st_ctim differs later, check again. */
 static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
                              const char *dest, struct stat *st) {
-  const mode_t unlocked = 07333; /* anything but read */
   const char *why = NULL;
   char hex[65];
 
-  if (fstat(qfd, st) != 0 || (st->st_mode & unlocked))
+  if (fstat(qfd, st) != 0 || (st->st_mode & 07333)) /* anything but read */
     why = "it is not locked down";
-  else if ((st->st_uid != geteuid() &&
-            fchown(qfd, geteuid(), (gid_t)-1) != 0) ||
-           fstat(qfd, st) != 0 || (st->st_mode & unlocked))
-    why = "it could not be secured for checking";
+  else if (st->st_uid != geteuid() || meta->original_uid != geteuid())
+    why = "only files owned by avd's own user get them back";
   else if (fcntl(qfd, F_SETLEASE, F_RDLCK) != 0)
     why = errno == EAGAIN ? "a process still has it open for writing"
                           : "open writers could not be ruled out";
@@ -5573,7 +5575,10 @@ static const char *quarantine_restore(const char *id) {
   const char *base;
   struct stat st, qst;
   struct quarantine_hold hold;
+  struct timespec start, now;
   bool setid;
+
+  clock_gettime(CLOCK_MONOTONIC, &start);
 
   if (!quarantine_id_valid(id)) {
     return "invalid id";
@@ -5666,8 +5671,15 @@ static const char *quarantine_restore(const char *id) {
       return "a scan is still quarantining a file - nothing was changed, "
              "try again";
     }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - start.tv_sec >= QUARANTINE_RESTORE_MAX_SECS) {
+      quarantine_inode_unlock(&hold);
+      close(pfd);
+      close(qfd);
+      return "the restore took too long - nothing was changed, try again";
+    }
     /* Touched since restore_setid_ok(), by a scan or restore of another hard
-     * link or by its owner: what was checked may no longer be true. */
+     * link: what was checked may no longer be true. */
     if (setid && (fstat(qfd, &st) != 0 ||
                   st.st_ctim.tv_sec != qst.st_ctim.tv_sec ||
                   st.st_ctim.tv_nsec != qst.st_ctim.tv_nsec)) {

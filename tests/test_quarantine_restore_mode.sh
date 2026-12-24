@@ -27,7 +27,9 @@
 # is locked down.
 #
 # Set-uid/set-gid come back only on the bytes that were scanned, with no
-# writer left who could change them. And a restore looks up no path while it
+# writer left who could change them, and only on avd's own files: another
+# owner could chmod and rewrite them. The file is not chowned before the
+# restore holds it, which could hit another link's restore. And a restore looks up no path while it
 # holds the inode: an unresponsive mount would block scans of that file.
 #
 # A DELETE during a RESTORE of the same entry must be refused: it would take
@@ -112,6 +114,8 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 /* Long, except where the timeout itself is tested. */
 static int restore_wait_secs = 60;
 #define QUARANTINE_RESTORE_WAIT_SECS restore_wait_secs
+static int restore_max_secs = 600;
+#define QUARANTINE_RESTORE_MAX_SECS restore_max_secs
 
 struct quarantine_meta;
 static const char *quarantine_dir;
@@ -130,12 +134,18 @@ static int spy_unlink(const char *path) {
 static bool lock_held(const struct stat *st);
 static void quarantine_file(int, const char *, const char *, const char *);
 static int fstat_errno;
+static bool foreign_inode; /* pretend somebody else owns the file */
 static int spy_fstat(int fd, struct stat *st) {
+  int rc;
+
   if (fstat_errno) {
     errno = fstat_errno;
     return -1;
   }
-  return fstat(fd, st);
+  rc = fstat(fd, st);
+  if (rc == 0 && foreign_inode)
+    st->st_uid++;
+  return rc;
 }
 static void send_err(int fd, const char *msg) {
   (void)fd;
@@ -233,7 +243,12 @@ static int spy_fchmod(int fd, mode_t mode) {
   }
   return fchmod(fd, drop_setgid ? mode & ~(mode_t)S_ISGID : mode);
 }
+static bool fake_fchown;
+static int unheld_chowns;
 static int spy_fchown(int fd, uid_t uid, gid_t gid) {
+  unheld_chowns += !any_held();
+  if (fake_fchown)
+    return 0;
   if (fchown_errno) {
     errno = fchown_errno;
     return -1;
@@ -503,7 +518,8 @@ int main(int argc, char **argv) {
 
   /* When set-uid/set-gid come back. */
   {
-    enum { SAME, CHANGED, NODIGEST, WRITER, MAPPED, LIVE, TOUCHED, PLAIN };
+    enum { SAME, CHANGED, NODIGEST, WRITER, MAPPED, LIVE, TOUCHED,
+           FOREIGN, FOREIGN_META, SLOW, PLAIN };
     static const struct {
       mode_t mode, want;
       const char *what;
@@ -515,10 +531,13 @@ int main(int argc, char **argv) {
         [MAPPED] = {06755, 0755, "still mapped writable: 0755"},
         [LIVE] = {06755, 0755, "not locked down (link restored): 0755"},
         [TOUCHED] = {06755, 0, "changed during the check: refused"},
+        [FOREIGN] = {06755, 0755, "owned by another user: 0755"},
+        [FOREIGN_META] = {06755, 0755, "to be owned by another user: 0755"},
+        [SLOW] = {0640, 0, "out of time: refused"},
         [PLAIN] = {0640, 0640, "changed, no set-uid/set-gid: 0640 kept"},
     };
 
-    held_lookups = hashed_held = 0;
+    held_lookups = hashed_held = unheld_chowns = 0;
     for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) {
       char entry[PATH_MAX];
       struct stat st;
@@ -541,14 +560,23 @@ int main(int argc, char **argv) {
       if (i != WRITER)
         close(fd);
       touch_after_hash = i == TOUCHED;
+      foreign_inode = i == FOREIGN;
+      fake_fchown = i == FOREIGN_META; /* so that it cannot fail */
+      cur_meta.original_uid = i == FOREIGN_META ? me + 1 : me;
+      if (i == SLOW)
+        restore_max_secs = 0;
       cmd_quarantine_restore(-1, "e");
-      touch_after_hash = false;
+      touch_after_hash = foreign_inode = fake_fchown = false;
+      cur_meta.original_uid = me;
+      restore_max_secs = 600;
       if (i == WRITER)
         close(fd);
       if (map)
         munmap(map, 4096);
-      if (i == TOUCHED)
-        ok = strstr(reply, "still quarantined") && access(entry, F_OK) == 0 &&
+      if (i == TOUCHED || i == SLOW)
+        ok = strstr(reply, i == SLOW ? "nothing was changed"
+                                     : "still quarantined") &&
+             quarantine_holds == NULL && access(entry, F_OK) == 0 &&
              access(cur_meta.original_path, F_OK) != 0;
       else
         ok = strncmp(reply, "OK", 2) == 0 &&
@@ -559,6 +587,7 @@ int main(int argc, char **argv) {
     }
     check(!held_lookups && !hashed_held,
           "restore looks up no path and hashes nothing with the inode held");
+    check(!unheld_chowns, "  and changes no owner without holding it");
   }
 
   /* The scan side: quarantines with the inode held, or with every inode
