@@ -127,12 +127,13 @@ AWK_CODE='function code(s) {
     gsub(/"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047/, "\"\"", s); return s
 }'
 strip_c_strings() { awk "$AWK_CODE"' { print code($0) }'; }
-# One line per real "->incomplete = true;" / ".incomplete = true;" in a
-# comment-stripped C body on stdin (string literals do not count), giving
-# the site's identity: the statement or condition just before it, " => ",
-# and the assignment's own line, so that a condition added on either one
-# shows. Whitespace is collapsed. Two assignments on one line print it
-# twice.
+# One line per mention of "incomplete" in a comment-stripped C body on
+# stdin (string literals do not count), giving the site's identity: the
+# statement or condition just before it, " => ", and the mention's own
+# line, so that a condition added on either one shows. Any mention, not
+# just "= true;": the flag can be set in many ways ("= 1", "|= x", through
+# a pointer), and scan_core() has no reason to touch it otherwise.
+# Whitespace is collapsed. Two mentions on one line print it twice.
 incomplete_sites() {
     awk "$AWK_CODE"'
     function trim(s) { gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
@@ -140,7 +141,7 @@ incomplete_sites() {
     END {
         for (i = 1; i <= NR; i++) {
             line = code(raw[i]); n = 0
-            while (match(line, /(->|\.)incomplete = true;/)) {
+            while (match(line, /incomplete/)) {
                 n++; line = substr(line, RSTART + RLENGTH)
             }
             if (n == 0) continue
@@ -228,6 +229,17 @@ if [ "$(c_rest_of_block start <<<"$BLOCK_IN" | incomplete_sites | wc -l)" -eq 1 
     pass "block and assignment matching ignores string and character literals"
 else
     fail "block and assignment matching reads literals as code - the checks below cannot be trusted"
+fi
+
+# However the flag is set, it is a site.
+missed=""
+for set in 'r->incomplete = 1;' 'r->incomplete=true;' 'r->incomplete |= x;' 'r.incomplete = !0;' 'f(&r->incomplete);'; do
+    [ "$(printf '%s\n' 'start();' "$set" | incomplete_sites)" = "start(); => $set" ] || missed+=" [$set]"
+done
+if [ -z "$missed" ]; then
+    pass "the incomplete flag is found however it is set"
+else
+    fail "the incomplete flag is not seen when set as$missed - the checks below cannot be trusted"
 fi
 
 # Code on the closing brace's own line still belongs to the block.
@@ -545,7 +557,7 @@ for msg in "skipping sha256 hash - file is" "file grew over the %d cap"; do
     rest="$(c_rest_of_block "$msg" <<<"$SCAN_BODY")"
     if [ -z "$rest" ]; then
         fail "scan_core()'s sha256 size-skip branch (\"$msg\") not found - the check would be vacuous"
-    elif grep -qE '(->|\.)incomplete = true;' <<<"$(strip_c_strings <<<"$rest")"; then
+    elif [ -n "$(incomplete_sites <<<"$rest")" ]; then
         fail "scan_core()'s sha256 size skip (\"$msg\") sets incomplete - fail-closed would deny large binaries"
     else
         pass "scan_core()'s sha256 size skip (\"$msg\") keeps the result complete"
@@ -614,9 +626,10 @@ fi
 # Since #145 the call (now in scan_core()) takes scan_yara_timeout_secs(),
 # which returns avd_scan_timeout_secs in-process and, in a scan worker,
 # shortens it to fit the request's deadline but never lengthens it. So
-# accept either the tunable itself or that helper - and then hold the
-# helper to the same rule: it must cap at the tunable and must not
-# reach for the compiled-in default. "Cap" means the whole clamp, not
+# require that helper - the bare tunable would ignore the time a worker has
+# left - and hold the helper to the same rule: it must cap at the tunable
+# and must not reach for the compiled-in default. "Cap" means the whole
+# clamp, not
 # just its condition: the guarded line must assign the tunable, nothing
 # after it may touch secs again, and the function must return secs.
 # The one-second floor before it is held the same way: 0 would hand
@@ -710,7 +723,7 @@ timeout_clamp_ok() {
 if [ "$YARA_TIMEOUT_ARG" = "SCAN_TIMEOUT_SECS" ]; then
     fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
 elif [ "$YARA_TIMEOUT_ARG" = "avd_scan_timeout_secs" ]; then
-    pass "scan_core() scans under the tunable budget, not the compiled-in default"
+    fail "scan_core() passes the bare tunable to YARA, ignoring the time a worker has left - use scan_yara_timeout_secs()"
 elif [ "$YARA_TIMEOUT_ARG" = "scan_yara_timeout_secs()" ] \
     && timeout_clamp_ok \
     && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
