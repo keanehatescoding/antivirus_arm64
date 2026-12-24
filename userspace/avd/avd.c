@@ -491,13 +491,18 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  * its verdict's reply deadline waiting for someone else's. So the hold is
  * per inode, and scans share it: only a restore excludes others, and it
  * holds the inode for a rename, a chown and a chmod, never for a copy. The
- * long wait falls on the restore, which has no deadline. Each holder is on
+ * long wait falls on the restore. Each holder is on
  * its caller's stack, linked in while it owns the inode;
  * quarantine_holds_lock only guards the list and is never held across file
  * I/O.
  *
  * A scan whose fstat() failed passes st == NULL: it cannot tell which inode
- * it has, so it and every restore exclude each other. */
+ * it has, so it and every restore exclude each other.
+ *
+ * A restore gives up after QUARANTINE_RESTORE_WAIT_SECS, well inside avctl's
+ * 30 s reply timeout: otherwise the client reports a failure and the restore
+ * still happens later, unseen. */
+#define QUARANTINE_RESTORE_WAIT_SECS 10
 struct quarantine_hold {
   struct quarantine_hold *next;
   dev_t dev;
@@ -509,10 +514,15 @@ static struct quarantine_hold *quarantine_holds;
 static pthread_mutex_t quarantine_holds_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t quarantine_holds_cv = PTHREAD_COND_INITIALIZER;
 
-static void quarantine_inode_lock(struct quarantine_hold *h,
+/* False, with nothing held, only for a restore that waited too long. */
+static bool quarantine_inode_lock(struct quarantine_hold *h,
                                   const struct stat *st, bool restore) {
   struct quarantine_hold *o;
+  struct timespec until;
+  int rc = 0;
 
+  clock_gettime(CLOCK_MONOTONIC, &until);
+  until.tv_sec += QUARANTINE_RESTORE_WAIT_SECS;
   h->any = !st;
   h->dev = st ? st->st_dev : 0;
   h->ino = st ? st->st_ino : 0;
@@ -525,11 +535,20 @@ static void quarantine_inode_lock(struct quarantine_hold *h,
         break;
     if (!o)
       break;
-    pthread_cond_wait(&quarantine_holds_cv, &quarantine_holds_lock);
+    if (rc == ETIMEDOUT) {
+      pthread_mutex_unlock(&quarantine_holds_lock);
+      return false;
+    }
+    if (restore)
+      rc = pthread_cond_clockwait(&quarantine_holds_cv, &quarantine_holds_lock,
+                                  CLOCK_MONOTONIC, &until);
+    else
+      pthread_cond_wait(&quarantine_holds_cv, &quarantine_holds_lock);
   }
   h->next = quarantine_holds;
   quarantine_holds = h;
   pthread_mutex_unlock(&quarantine_holds_lock);
+  return true;
 }
 
 static void quarantine_inode_unlock(struct quarantine_hold *h) {
@@ -2012,6 +2031,53 @@ static int unlink_original_pinned(const char *path, const struct stat *want) {
 }
 
 /*
+ * The mode a file had before an earlier quarantine set it to 0000, or 0 if
+ * no entry records one. Quarantining hard-links the file, so another link or
+ * an fd opened earlier reaches the same, now mode-0000, inode, and a second
+ * scan of it would record 0000 as the original mode. The earlier entry's
+ * sidecar has the real one: it is written before that chmod. Used only while
+ * owner and group still match, so set-uid never moves to another owner.
+ */
+static mode_t quarantined_mode(int qdirfd, const struct stat *want) {
+  static const char suffix[] = ".quarantined";
+  char entry[PATH_MAX];
+  struct quarantine_meta meta;
+  struct dirent *de;
+  struct stat st;
+  mode_t mode = 0;
+  DIR *dir;
+  int fd;
+
+  /* A new open file description: readdir() moves the offset. */
+  fd = openat(qdirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0)
+    return 0;
+  dir = fdopendir(fd);
+  if (!dir) {
+    close(fd);
+    return 0;
+  }
+  while (mode == 0 && (de = readdir(dir)) != NULL) {
+    size_t len = strlen(de->d_name);
+
+    if (len < sizeof(suffix) ||
+        strcmp(de->d_name + len - (sizeof(suffix) - 1), suffix) != 0 ||
+        fstatat(qdirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        st.st_dev != want->st_dev || st.st_ino != want->st_ino)
+      continue;
+    /* Through the pinned directory, like every other access here. */
+    if (snprintf(entry, sizeof(entry), "/proc/self/fd/%d/%s.meta", qdirfd,
+                 de->d_name) >= (int)sizeof(entry) ||
+        read_quarantine_meta(entry, &meta) != 0)
+      continue;
+    if (meta.original_uid == want->st_uid && meta.original_gid == want->st_gid)
+      mode = meta.original_mode & 07777;
+  }
+  closedir(dir);
+  return mode;
+}
+
+/*
  * Moves the already-open file `fd` into the quarantine directory and
  * chmod's it to 0000 (unreadable/unwritable/unexecutable by anyone,
  * including root without an explicit chmod back - a deliberate speed
@@ -2099,6 +2165,8 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
    * unrelated identity recheck immediately before the original's
    * unlink(). */
   have_orig_st = (fstat(fd, &orig_st) == 0);
+  if (have_orig_st && (orig_st.st_mode & 07777) == 0)
+    orig_st.st_mode |= quarantined_mode(qdirfd, &orig_st);
 
   base = strrchr(path, '/');
   base = base ? base + 1 : path;
@@ -5544,7 +5612,11 @@ static const char *quarantine_restore(const char *id) {
      * its sidecar in place for manual recovery.
      *
      * The inode is held from here until the mode is set. */
-    quarantine_inode_lock(&hold, &qst, true);
+    if (!quarantine_inode_lock(&hold, &qst, true)) {
+      close(qfd);
+      return "a scan is still quarantining a file - nothing was changed, "
+             "try again";
+    }
     if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
                   RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
