@@ -14,7 +14,9 @@
 #   3. end to end through scan_dispatch(): clean files (text, random, empty,
 #      an ELF, a 40 MB file) come back CLEAN, and an ELF without section
 #      headers is convicted by the shipped rules, i.e. the worker's logging
-#      and the whole YARA path work under the filter
+#      and the whole YARA path work under the filter. Hardening with
+#      AVD_SCAN_PROCS=0 is refused at startup, and with no worker alive a
+#      hardened daemon reports no verdict instead of scanning in-process
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -201,6 +203,8 @@ cat > "$BUILD_DIR/workers.c" <<'EOF'
 #define _GNU_SOURCE
 #define main avd_real_main
 #include "avd.c"
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 #undef main
 
 static int field(pid_t pid, const char *key, char *out, size_t n) {
@@ -228,6 +232,12 @@ static int field(pid_t pid, const char *key, char *out, size_t n) {
   return -1;
 }
 
+static volatile sig_atomic_t got_term;
+static void on_term(int sig) {
+  (void)sig;
+  got_term = 1;
+}
+
 static int check(const char *what, int ok) {
   printf("%s %s\n", ok ? "PASS:" : "FAIL:", what);
   return !ok;
@@ -245,22 +255,330 @@ static void scan(const char *path, struct scan_result *r) {
   close(fd);
 }
 
+static int alive_now(void) {
+  int n;
+
+  pthread_mutex_lock(&scanproc_lock);
+  n = scanproc_alive;
+  pthread_mutex_unlock(&scanproc_lock);
+  return n;
+}
+
+static int wait_alive(int want, int secs) {
+  for (int t = 0; t < secs * 20; t++) {
+    if (alive_now() == want)
+      return 1;
+    usleep(50000);
+  }
+  return alive_now() == want;
+}
+
+/* Kill an idle worker and wait for it to exit, leaving its slot as it is. */
+static int kill_idle(int i) {
+  struct pollfd pf = {.fd = scanprocs[i].pidfd, .events = POLLIN};
+
+  return kill(scanprocs[i].pid, SIGKILL) == 0 && poll(&pf, 1, 5000) == 1;
+}
+
+/* Wait until every slot holds a live worker that is none of `old`. */
+static int wait_replaced(const pid_t *old, int nold, int secs) {
+  for (int t = 0; t < secs * 20; t++) {
+    int ok = 1;
+
+    pthread_mutex_lock(&scanproc_lock);
+    for (int i = 0; i < scanproc_n; i++) {
+      if (!scanprocs[i].alive)
+        ok = 0;
+      for (int k = 0; k < nold; k++)
+        if (scanprocs[i].pid == old[k])
+          ok = 0;
+    }
+    pthread_mutex_unlock(&scanproc_lock);
+    if (ok)
+      return 1;
+    usleep(50000);
+  }
+  return 0;
+}
+
+static double now_s(void) {
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* uid != 0, no capabilities at all, NoNewPrivs and a seccomp filter. */
+static int worker_hardened(pid_t pid) {
+  char v[128], a[64] = "x", b[64] = "x", c[64] = "x", nnp[16] = "x",
+                  sec[16] = "x";
+  unsigned u[4] = {0};
+
+  if (field(pid, "Uid:", v, sizeof(v)) != 0)
+    return 0;
+  sscanf(v, "%u %u %u %u", &u[0], &u[1], &u[2], &u[3]);
+  field(pid, "CapEff:", a, sizeof(a));
+  field(pid, "CapPrm:", b, sizeof(b));
+  field(pid, "CapBnd:", c, sizeof(c));
+  field(pid, "NoNewPrivs:", nnp, sizeof(nnp));
+  field(pid, "Seccomp:", sec, sizeof(sec));
+  return u[0] && u[1] && u[2] && !strcmp(a, "0000000000000000") &&
+         !strcmp(b, "0000000000000000") && !strcmp(c, "0000000000000000") &&
+         !strcmp(nnp, "1") && !strcmp(sec, "2");
+}
+
+/* A scan on another thread, timed, so the main thread can act while it
+ * queues. */
+struct bg_scan {
+  const char *path;
+  bool gate; /* scan as a fail-closed exec gate responder would */
+  struct scan_result r;
+  double t0, t1;
+};
+
+static void *bg_scan_main(void *arg) {
+  struct bg_scan *b = arg;
+
+  scanproc_tls_no_respawn_wait = b->gate;
+  scan(b->path, &b->r);
+  b->t1 = now_s();
+  return NULL;
+}
+
+/* Wait until `gate` exec-gate scans and `plain` ordinary ones are queued in
+ * scanproc_checkout(). A fixed sleep could end before they get there, and a
+ * scan that arrives after the pool has emptied (or the supervisor has died)
+ * never queues, so the checks on releasing a queued one would pass without
+ * testing it. */
+static int wait_queued(int gate, int plain, int secs) {
+  for (int t = 0; t < secs * 100; t++) {
+    int g = 0, p = 0;
+
+    pthread_mutex_lock(&scanproc_lock);
+    for (struct scanproc_waiter *w = scanproc_wait_head; w; w = w->next) {
+      if (w->no_respawn)
+        g++;
+      else
+        p++;
+    }
+    pthread_mutex_unlock(&scanproc_lock);
+    if (g == gate && p == plain)
+      return 1;
+    usleep(10000);
+  }
+  return 0;
+}
+
+static int is_plain(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "plain");
+}
+
+static int is_gate(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "gate");
+}
+
+static int is_stall(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "stall");
+}
+
+static int is_gatestall(int argc, char **argv) {
+  return argc > 10 && !strcmp(argv[10], "gatestall");
+}
+
+/* A supervisor that is alive but never answers (stopped here) must not
+ * leave a hardened daemon without workers for good: with none left it is
+ * killed and handled as lost. `gate`: under a fail-closed exec gate that
+ * flags the loss without stopping avd. Otherwise one worker is kept at
+ * first, and the supervisor must be left alone while it lives. */
+static int stall_main(char **argv, bool gate) {
+  struct scan_result r;
+  double t0;
+  int bad = 0;
+
+  avd_scan_procs_harden = 1;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  signal(SIGTERM, on_term);
+  scanproc_exit_on_sup_lost = true;
+  scanproc_sup_loss_hold = gate;
+  bad += check("stall: scanproc_init() succeeds with hardening on",
+               scanproc_init(2) == 0);
+  if (bad || !scanprocs)
+    return 1;
+  bad += check("stall: self-test and respawn thread start",
+               scanproc_selftest() == 0 && scanproc_respawn_start() == 0);
+  kill(scanproc_sup_pid, SIGSTOP);
+  t0 = now_s();
+  kill(scanprocs[0].pid, SIGKILL);
+  if (gate) {
+    kill(scanprocs[1].pid, SIGKILL);
+    bad += check("gate stall: pool drains", wait_alive(0, 10));
+    while (now_s() - t0 < 15.0)
+      usleep(100000);
+    bad += check("gate stall: one unanswered wait does not lose the supervisor",
+                 scanproc_sup_lost == 0);
+  } else {
+    /* Four waits of 10 s with 1 s between them. */
+    while (now_s() - t0 < 45.0)
+      usleep(100000);
+    scan(argv[9], &r);
+    bad += check("stall: supervisor left alone while a worker still scans",
+                 scanproc_sup_lost == 0 && got_term == 0 && alive_now() == 1 &&
+                     r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+    kill(scanprocs[1].pid, SIGKILL);
+    bad += check("stall: pool drains", wait_alive(0, 20));
+  }
+  for (int waited = 0; !scanproc_sup_lost && waited < 300; waited++)
+    usleep(100000);
+  if (gate) {
+    usleep(1500000); /* give a wrong stop time to arrive */
+    bad += check("gate stall: loss is flagged but avd is not stopped",
+                 scanproc_sup_lost == 1 && got_term == 0);
+  } else {
+    for (int waited = 0; !got_term && waited < 20; waited++)
+      usleep(100000);
+    bad += check("stall: unresponsive supervisor stops avd for a restart",
+                 scanproc_sup_lost == 1 && got_term == 1);
+  }
+  t0 = now_s();
+  scan(argv[9], &r);
+  bad += check("stall: a new scan reports no verdict without queueing",
+               r.unavailable && r.verdict != AV_VERDICT_MALICIOUS &&
+                   now_s() - t0 < 0.5);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
+/* Hardened pool while a fail-closed fanotify exec gate runs (main() sets
+ * scanproc_sup_loss_hold for it). Stopping avd would release the gate's
+ * pending exec events as allowed and leave the mounts ungated until the
+ * restart, so losing the supervisor must be flagged but must NOT stop avd.
+ * If the gate then turns out not to run, main() releases the hold and the
+ * skipped stop happens at that point. */
+static int gate_main(char **argv) {
+  int bad = 0;
+
+  avd_scan_procs_harden = 1;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  signal(SIGTERM, on_term);
+  scanproc_exit_on_sup_lost = true;
+  scanproc_sup_loss_hold = true;
+  bad += check("gate: scanproc_init() succeeds with hardening on",
+               scanproc_init(2) == 0);
+  if (bad || !scanprocs)
+    return 1;
+  bad += check("gate: self-test and respawn thread start",
+               scanproc_selftest() == 0 && scanproc_respawn_start() == 0);
+  kill(scanproc_sup_pid, SIGKILL);
+  bad += check("gate: pool drains when the supervisor dies", wait_alive(0, 10));
+  for (int waited = 0; !scanproc_sup_lost && waited < 50; waited++)
+    usleep(100000);
+  usleep(1500000); /* give a wrong stop time to arrive */
+  bad += check("fail-closed gate: loss is flagged but avd is not stopped",
+               scanproc_sup_lost == 1 && got_term == 0);
+  scanproc_sup_loss_release();
+  for (int waited = 0; !got_term && waited < 20; waited++)
+    usleep(100000);
+  bad += check("gate did not start after all: the skipped stop happens",
+               got_term == 1);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
+/* Unhardened pool: respawn works, and with no worker left the daemon still
+ * scans in-process (the AV must not go blind). */
+static int plain_main(char **argv) {
+  struct scan_result r;
+  int bad = 0;
+
+  avd_scan_procs_harden = 0;
+  if (load_rules(argv[1]) != 0)
+    return 2;
+  load_fuzzy_corpus(argv[2]);
+  load_tlsh_corpus(argv[3]);
+  bad += check("plain: scanproc_init() succeeds", scanproc_init(2) == 0);
+  if (bad || !scanprocs)
+    return 1;
+  bad += check("plain: idle workers killed before the scan",
+               kill_idle(0) && kill_idle(1));
+  scan(argv[9], &r);
+  bad += check("plain: every worker exited while idle: scanned in-process",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable &&
+                   alive_now() == 0);
+  bad += check("plain: respawn thread starts", scanproc_respawn_start() == 0);
+  bad += check("plain: the lost workers are replaced", wait_alive(2, 15));
+  {
+    pid_t old = scanprocs[0].pid;
+
+    kill(old, SIGKILL);
+    bad += check("plain: a killed idle worker is replaced",
+                 wait_replaced(&old, 1, 15) && alive_now() == 2);
+  }
+  scan(argv[4], &r);
+  bad += check("plain: scan works through the new pool",
+               r.verdict == AV_VERDICT_CLEAN && !r.incomplete && !r.unavailable);
+  kill(scanproc_sup_pid, SIGKILL);
+  bad += check("plain: pool drains when the supervisor dies", wait_alive(0, 10));
+  usleep(2500000); /* two respawn-thread passes */
+  bad += check("plain: supervisor loss is not fatal (in-process fallback)",
+               scanproc_sup_lost == 0);
+  scan(argv[9], &r);
+  bad += check("plain: with no worker the daemon still scans in-process",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
 int main(int argc, char **argv) {
   struct scan_result r;
   int bad = 0;
 
   if (argc < 9)
     return 2;
+  if (is_plain(argc, argv))
+    return plain_main(argv);
+  if (is_gate(argc, argv))
+    return gate_main(argv);
+  if (is_stall(argc, argv) || is_gatestall(argc, argv))
+    return stall_main(argv, is_gatestall(argc, argv));
   avd_scan_procs_harden = 1;
   if (load_rules(argv[1]) != 0)
     return 2;
   load_fuzzy_corpus(argv[2]);
   load_tlsh_corpus(argv[3]);
+  /* Hardening applies to the pool: with no workers every scan would run
+   * in-process as root, so avd must refuse to start. */
+  bad += check("scanproc_init(0) refuses hardening with no workers",
+               scanproc_init(0) != 0 && !scanprocs);
+  /* And if something did get past that with no pool, dispatch must still
+   * not scan in the daemon: the text file would come back CLEAN and
+   * complete from an in-process scan. */
+  scan(argv[4], &r);
+  bad += check("hardened with no pool: no verdict, not an in-process scan",
+               r.unavailable && r.incomplete);
   bad += check("scanproc_init() succeeds with hardening on",
                scanproc_init(2) == 0);
+  /* A half-built pool has unstarted slots (pid 0); the kill blocks below
+   * must never signal one - kill(0, ...) hits our own process group. */
+  if (bad)
+    return 1;
   bad += check("self-test scan passes in every worker", scanproc_selftest() == 0);
+  /* The respawn thread is not running yet, so nothing sweeps this up: the
+   * scan itself must find the dead worker and move on to the live one. */
+  bad += check("idle worker killed before the scan", kill_idle(0));
+  scan(argv[9], &r);
+  bad += check("scan skips a worker that exited while idle",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.incomplete &&
+                   !r.unavailable && alive_now() == 1);
+  bad += check("respawn thread starts", scanproc_respawn_start() == 0);
   if (!scanprocs)
     return 1;
+  bad += check("the worker lost before that is replaced", wait_alive(2, 15));
 
   for (int i = 0; i < scanproc_n; i++) {
     char v[128], what[96];
@@ -311,6 +629,170 @@ int main(int argc, char **argv) {
                r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable &&
                    strstr(r.rule_name, "No_Section_Headers") != NULL);
   bad += check("every worker survived all of the above", scanproc_alive == 2);
+
+  /* Respawn: kill both idle workers; the pool must rebuild itself with
+   * workers that are as hardened as the originals. */
+  {
+    pid_t old[2] = {scanprocs[0].pid, scanprocs[1].pid};
+    int fresh = 1;
+
+    kill(old[0], SIGKILL);
+    kill(old[1], SIGKILL);
+    bad += check("killed idle workers are replaced",
+                 wait_replaced(old, 2, 20) && alive_now() == 2);
+    for (int i = 0; i < 2; i++) {
+      char what[96];
+
+      if (scanprocs[i].pid == old[0] || scanprocs[i].pid == old[1])
+        fresh = 0;
+      snprintf(what, sizeof(what), "replacement worker %d is fully hardened", i);
+      bad += check(what, worker_hardened(scanprocs[i].pid));
+    }
+    bad += check("replacements are new processes", fresh);
+    scan(argv[4], &r);
+    bad += check("scan works through the replacement pool",
+                 r.verdict == AV_VERDICT_CLEAN && !r.incomplete &&
+                     !r.unavailable);
+    scan(argv[9], &r);
+    bad += check("replacement workers still convict",
+                 r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+  }
+
+  /* Fail closed when the pool is empty. While the supervisor lives (here
+   * stopped, so it cannot answer yet) a replacement may still come, and a
+   * hardened scan queues for it until its deadline. Once the supervisor
+   * is gone none can: a scan already queued is released at once, a new
+   * one does not queue, both report no verdict (never an in-process
+   * scan), and avd stops itself so systemd can restart it. */
+  {
+    double t0, waited;
+    pthread_t th;
+    struct bg_scan bg = {.path = argv[9]};
+
+    double t_spawn;
+    int q1 = -1, q2 = -1;
+    pthread_t th_gate, th_plain;
+    struct bg_scan bg_gate = {.path = argv[9], .gate = true};
+    struct bg_scan bg_plain = {.path = argv[9]};
+
+    /* A fail-closed exec gate responder must never park waiting for a
+     * replacement: it would stop reading permission events. Hold every
+     * worker (as busy scans would), queue a gate scan and an ordinary
+     * one, then retire the workers: the pool is empty with the
+     * supervisor still there (stopped), so the ordinary scan waits on
+     * to its deadline while the gate scan is released at once. */
+    avd_scan_timeout_secs = 3;
+    kill(scanproc_sup_pid, SIGSTOP);
+    pthread_mutex_lock(&scanproc_lock);
+    for (int i = 0; i < scanproc_n; i++)
+      if (scanprocs[i].alive)
+        scanprocs[i].busy = true;
+    pthread_mutex_unlock(&scanproc_lock);
+    bg_gate.t0 = bg_plain.t0 = now_s();
+    if (pthread_create(&th_gate, NULL, bg_scan_main, &bg_gate) != 0 ||
+        pthread_create(&th_plain, NULL, bg_scan_main, &bg_plain) != 0)
+      return 1;
+    bad += check("a gate scan and an ordinary one queue for a busy pool",
+                 wait_queued(1, 1, 2));
+    t0 = now_s();
+    for (int i = 0; i < scanproc_n; i++)
+      if (scanprocs[i].alive)
+        scanproc_retire(&scanprocs[i], "test", 0);
+    pthread_join(th_gate, NULL);
+    pthread_join(th_plain, NULL);
+    bad += check("pool drains while the supervisor is stopped",
+                 wait_alive(0, 10));
+    bad += check("gate responder queued when the pool empties: no verdict",
+                 bg_gate.r.unavailable &&
+                     bg_gate.r.verdict != AV_VERDICT_MALICIOUS);
+    bad += check("...released at once, not left waiting for a replacement",
+                 bg_gate.t1 - t0 < 1.0);
+    bad += check("ordinary scan queued with it still waits to its deadline",
+                 bg_plain.r.unavailable && bg_plain.t1 - bg_plain.t0 >= 2.5);
+    /* One SPAWN request is now waiting at the stopped supervisor. Time the
+     * retry check below from here, once the request is known to be sent. */
+    for (int t = 0; t < 100; t++) {
+      if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q1) != 0)
+        q1 = -1;
+      if (q1 != 0)
+        break;
+      usleep(50000);
+    }
+    t_spawn = now_s();
+
+    avd_scan_timeout_secs = 2;
+    t0 = now_s();
+    scan(argv[9], &r);
+    waited = now_s() - t0;
+    bad += check("hardened with an empty pool: no verdict, not an in-process scan",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS);
+    /* Lower bound: it must queue for a replacement until its 2 s
+     * deadline, not give up the moment the pool is empty. Upper bound:
+     * it must not hang. */
+    bad += check("...and it waits for a replacement until the deadline",
+                 waited >= 1.5);
+    bad += check("...and it gives up by the request deadline", waited < 6.0);
+
+    /* A gate responder arriving at the empty pool does not queue. */
+    scanproc_tls_no_respawn_wait = true;
+    t0 = now_s();
+    scan(argv[9], &r);
+    waited = now_s() - t0;
+    scanproc_tls_no_respawn_wait = false;
+    bad += check("gate responder on an empty pool: no verdict without waiting",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS &&
+                     waited < 0.5);
+
+    /* The respawn thread's spawn request times out after 10 s and is
+     * retried 1 s later. That retry must wait for the reply still owed
+     * rather than queue a second SPAWN, which the supervisor would fork
+     * on waking regardless of the rate limit. */
+    while (now_s() - t_spawn < 13.0)
+      usleep(100000);
+    if (ioctl(scanproc_sup_fd, SIOCOUTQ, &q2) != 0)
+      q2 = -1;
+    if (check("stalled supervisor: one SPAWN request outstanding, not more",
+              q1 > 0 && q2 == q1)) {
+      bad++;
+      fprintf(stderr, "  (supervisor socket send queue: %d, then %d)\n", q1,
+              q2);
+    }
+    /* The supervisor stays stopped: woken, it would answer that request
+     * and refill the pool before the loss case below. */
+
+    /* With nothing able to build a worker again, a hardened daemon must
+     * not sit there answering "no verdict" forever: it stops itself with
+     * SIGTERM (main()'s handler turns that into exit 1, and systemd
+     * restarts it). Catch the signal here instead of dying of it. */
+    signal(SIGTERM, on_term);
+    scanproc_exit_on_sup_lost = true;
+    avd_scan_timeout_secs = 8;
+    bg.t0 = now_s();
+    if (pthread_create(&th, NULL, bg_scan_main, &bg) != 0)
+      return 1;
+    bad += check("a scan queues on the empty pool while the supervisor lives",
+                 wait_queued(0, 1, 4));
+    kill(scanproc_sup_pid, SIGKILL);
+    pthread_join(th, NULL);
+    bad += check("supervisor lost: a queued scan reports no verdict",
+                 bg.r.unavailable && bg.r.verdict != AV_VERDICT_MALICIOUS);
+    bad += check("...and is released at once, not at its 8 s deadline",
+                 bg.t1 - bg.t0 < 4.0);
+    {
+      int n = 0;
+
+      while (!got_term && n++ < 50)
+        usleep(100000);
+      bad += check("hardened: supervisor loss stops avd for a restart",
+                   scanproc_sup_lost == 1 && got_term == 1);
+    }
+    t0 = now_s();
+    scan(argv[9], &r);
+    waited = now_s() - t0;
+    bad += check("supervisor lost: a new scan reports no verdict without queueing",
+                 r.unavailable && r.verdict != AV_VERDICT_MALICIOUS &&
+                     waited < 0.5);
+  }
   scanproc_shutdown();
   return bad != 0;
 }
@@ -349,17 +831,72 @@ if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 y
 fi
 
 if [ "$WORKERS_BUILT" -eq 1 ]; then
+    # These two mostly wait (about a minute), so run them beside the rest.
+    STALL_PIDS=()
+    for mode in stall gatestall; do
+        "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+            "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+            "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+            "$BUILD_DIR/nosec_elf.bin" "$mode" \
+            >"$BUILD_DIR/$mode.out" 2>"$BUILD_DIR/$mode.err" &
+        STALL_PIDS+=("$!")
+    done
     "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
         "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
         "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
         "$BUILD_DIR/nosec_elf.bin" >"$BUILD_DIR/workers.out" 2>"$BUILD_DIR/workers.err"
     WORKERS_RC=$?
+    "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+        "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+        "$BUILD_DIR/nosec_elf.bin" plain >"$BUILD_DIR/plain.out" 2>"$BUILD_DIR/plain.err"
+    PLAIN_RC=$?
+    "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" "$BUILD_DIR/text.txt" "$BUILD_DIR/rand.bin" \
+        "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
+        "$BUILD_DIR/nosec_elf.bin" gate >"$BUILD_DIR/gate.out" 2>"$BUILD_DIR/gate.err"
+    GATE_RC=$?
     while IFS= read -r line; do
         case "$line" in
             PASS:*) pass "${line#PASS: }" ;;
             FAIL:*) fail "${line#FAIL: }" ;;
         esac
     done <"$BUILD_DIR/workers.out"
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/plain.out"
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/gate.out"
+    for mode in stall gatestall; do
+        STALL_RC=0
+        wait "${STALL_PIDS[0]}" || STALL_RC=$?
+        STALL_PIDS=("${STALL_PIDS[@]:1}")
+        while IFS= read -r line; do
+            case "$line" in
+                PASS:*) pass "${line#PASS: }" ;;
+                FAIL:*) fail "${line#FAIL: }" ;;
+            esac
+        done <"$BUILD_DIR/$mode.out"
+        if [ "$STALL_RC" -ne 0 ]; then
+            fail "unresponsive-supervisor harness ($mode) exited with status $STALL_RC"
+            tail -8 "$BUILD_DIR/$mode.err"
+        fi
+    done
+    if [ "$GATE_RC" -ne 0 ]; then
+        fail "fail-closed gate harness exited with status $GATE_RC"
+        tail -8 "$BUILD_DIR/gate.err"
+    fi
+    if [ "$PLAIN_RC" -ne 0 ]; then
+        fail "unhardened worker harness exited with status $PLAIN_RC"
+        tail -8 "$BUILD_DIR/plain.err"
+    fi
     # a harness that died early prints few or no lines; that must not pass
     if [ "$WORKERS_RC" -ne 0 ]; then
         fail "worker harness exited with status $WORKERS_RC"

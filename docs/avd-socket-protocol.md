@@ -249,15 +249,24 @@ it gets there.
     socket, executes, forks, signals, mounts or changes limits; `mmap` is
     private mappings only. It is built from the build host's own syscall
     numbers, so the aarch64 binary carries the aarch64 filter. avd refuses
-    to start if the user does not exist, if `VmData` cannot be read (so no
+    to start if `AVD_SCAN_PROCS` is `0` (hardening applies to the worker
+    pool, and with no pool every scan would run in-process as root), if
+    the user does not exist, if `VmData` cannot be read (so no
     data limit could be set), if a worker does not report ready after
     hardening, or if a self-test scan through every worker fails. The
     self-test is a small in-memory probe: it catches a syscall the filter
     blocks on the paths that probe reaches (read, hashing, YARA), not every
     gap other inputs could expose on live scans - the probe is too short to
-    produce a TLSH digest, for one. Known limits: workers are still not
-    respawned, and once the last one is gone the daemon scans in-process
-    as root; a compromised worker can forge log lines on stdout/stderr
+    produce a TLSH digest, for one. With hardening on, the daemon never
+    scans in-process: while no worker is alive a request waits for a
+    replacement until its deadline and then reports no verdict. The
+    exception is a fanotify exec gate with `AVD_FANOTIFY_FAIL_CLOSED=1`:
+    its responders do not wait for a replacement (they still wait for a
+    busy worker) but report no verdict at once, so the exec is denied and
+    the gate keeps reading events - an event the kernel queue cannot hold
+    would otherwise go through undecided. Known
+    limits: the supervisor (below) stays root, but it only forks workers
+    on request from the daemon and parses no files; a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
     writes fail, so the logs are dropped); a compromised worker can `stat`
     paths that `nobody` may search, because the filter cannot see the path
@@ -278,28 +287,104 @@ it gets there.
     YARA's timeout is never below one second, so when roughly a second or
     less is left when YARA starts - as always happens with
     `AVD_SCAN_TIMEOUT_SECS=1`, a scan that keeps going can reach the
-    deadline first and cost the worker its life; with no respawn yet, a
-    sustained run of such requests can drain the pool). A worker
+    deadline first and cost the worker its life; replacements are rate
+    limited, so a sustained run of such requests can leave the pool short). A worker
     still silent at the deadline, including during hashing, which has no
     timeout of its own, is killed and retired. Two more caveats: (1) once
-    the last worker has been retired, a request that still has time left
-    is scanned in the daemon, and that scan does not enforce the
+    the last worker has been retired, an unhardened request that still
+    has time left is scanned in the daemon, and that scan does not enforce the
     remaining deadline - it uses the plain `AVD_SCAN_TIMEOUT_SECS` YARA
     timeout; (2) retiring a worker is synchronous: the kill is normally
     reaped in milliseconds, but a worker stuck in uninterruptible I/O can
     hold the caller for up to about two more seconds. A client's own
     timeout (such as `avctl`'s) should therefore leave a few seconds of
     headroom over `AVD_SCAN_TIMEOUT_SECS`.
+  - *Workers are replaced.* A small supervisor process, forked before the
+    daemon has any thread, forks every worker (the first ones too) and
+    hands the daemon each worker's socket and a pidfd; a daemon thread
+    asks it for a replacement whenever a worker is retired or is found to
+    have exited while idle (checked about once a second). Replacements
+    are rate limited - a burst of 8, then one every 5 s, and a retry
+    delay of 1 s after a failure - so a file that kills every worker it
+    reaches costs a bounded number of forks, not a fork storm. The
+    daemon never has more than one spawn request outstanding: if the
+    supervisor is slow to answer, the next attempt waits for that reply
+    instead of asking again, so a stalled supervisor cannot build up a
+    backlog of requests that it then forks all at once. In hardened mode,
+    a supervisor that has left its request unanswered for three waits in
+    a row (10 s each, so about half a minute) is killed once no worker is
+    left, and what follows is the same as if it had died (below). While
+    any worker is still alive it is left alone, since that worker still
+    gives verdicts and would die with it. In
+    hardened mode a replacement must report ready and pass the same probe
+    scan as the originals before it takes requests. Replacements start
+    from the rules and corpora loaded at daemon start, as the original
+    workers did; avd does not reload them at runtime. If the supervisor
+    dies, its workers die with it and no replacement is possible, because
+    a new supervisor cannot be forked safely from the running (threaded)
+    daemon. Unhardened mode then scans in the daemon. Hardened mode reports
+    no verdict for every scan, at once rather than at the request
+    deadline (no replacement can come, so nothing queues for one), and
+    within about a second starts avd's ordinary shutdown. avd exits with
+    status 1 once in-flight scans have drained, which can take longer than
+    their request deadline (a worker that missed it gets up to 2 s more to
+    exit), and `Restart=on-failure` in the shipped unit starts it again
+    with a new supervisor. Until then the kernel's own fail-open/fail-closed
+    policy applies. The exception is a running fanotify exec gate with
+    `AVD_FANOTIFY_FAIL_CLOSED=1`: stopping avd would release pending exec
+    events as allowed and leave the marked mounts ungated until the
+    restart, so avd stays up instead and every gated exec is denied. That
+    can include `systemctl` itself when `/` is marked, so the log line names
+    a recovery that runs nothing new: send avd `SIGTERM` from a process
+    that is already running, e.g. `kill -TERM <pid>` as a builtin of an
+    open root shell (or, as a last resort, `echo b > /proc/sysrq-trigger`).
+    avd then exits with status 1, which closes the gate and removes its
+    marks, and `Restart=on-failure` starts it again. A hardened replacement that cannot be probed because
+    retired workers still hold the snapshot budget is kept and probed
+    again for up to 30 s, not killed as faulty. Needs Linux 5.3+
+    (`pidfd_open`).
+  - *Before you set `AVD_SCAN_PROCS_HARDEN=1`.* Hardening isolates the
+    parsers; it does not by itself block anything. A scan that gets no
+    worker in time ends with no verdict, where unhardened mode could still
+    have scanned the file in the daemon. What happens to that exec is
+    decided elsewhere: by default the kernel lets it run (`avctl policy
+    get` shows `fail-open`), and so does a fanotify gate without
+    `AVD_FANOTIFY_FAIL_CLOSED=1`. A replacement worker only covers later
+    requests; nothing goes back to scan what already ran. To act on
+    those execs, use `avctl policy set fail-closed`, which kills the
+    process (read the warnings about it in `netlink-protocol.md`), the
+    fail-closed gate, which denies the exec, or both. The kernel
+    policy needs an `av.ko` that sends file identity: an older one is
+    answered `CLEAN` when there is no verdict, whatever the policy says.
+    With the fail-closed gate, also plan for losing the supervisor:
+    - *Have a way in first.* Every gated exec is denied until avd is
+      restarted, so a new login may be impossible, `ssh` included. Keep a
+      root shell open that you can reach, or another control that needs no
+      new exec from a marked mount, and check it before enabling the gate.
+    - *The restart itself is a gap.* Once avd exits, pending execs are
+      allowed and the mounts are unmarked until the new daemon has waited
+      out `RestartSec` (5 s in the shipped unit), started its workers and
+      marked them again. Execs in that window are not gated. If that is not
+      acceptable, stop the workload or isolate the host before restarting.
+    - *Check every mount afterwards.* avd starts as long as one
+      `AVD_FANOTIFY_MARK` entry could be marked, and does not retry the
+      others, so a mount that was missing during the restart stays ungated
+      while avd looks healthy. Before resuming the workload, make sure each
+      entry was mounted before avd started, has its own `watching mount`
+      line in this start's log, and has no `fanotify_mark(...) failed`
+      line. If one is missing, mount it and restart avd again. (An entry
+      whose directory exists but is not mounted yet is worse: it marks the
+      parent mount instead and logs success.)
   - *A scan with no verdict* (worker crashed, replied malformed data,
-    missed the request's deadline, or no worker was free in time) is never reported as clean. The kernel gets
+    missed the request's deadline, or no worker was free in time - or, with `AVD_SCAN_PROCS_HARDEN=1`, none was alive) is never reported as clean. The kernel gets
     `AV_VERDICT_UNAVAILABLE`, so its fail-open/fail-closed daemon policy
     applies (a kernel too old to send file identity does not understand
     it and still gets the fail-open `CLEAN`); `SCAN` returns
     `INCOMPLETE`; the fanotify gate applies `AVD_FANOTIFY_FAIL_CLOSED`.
     It is not written to `VERDICTS RECENT`, which only holds verdicts.
     The file is never re-scanned in the daemon, and a worker that failed
-    is killed and retired (not respawned yet; with none left, scans run
-    in the daemon again).
+    is killed, retired and replaced (unhardened mode scans in the daemon
+    while none is alive; hardened mode never does).
   - *YARA snapshot budget.* The worker asks the daemon for bytes when it
     knows the snapshot size and is about to allocate, after SHA-256 -
     not when the request is sent, since two large scans can otherwise
