@@ -194,6 +194,27 @@ c_depths() {
     }'
 }
 
+# The innermost C block around the first line matching the fixed string $1,
+# with the line that opens it. Empty when c_rest_of_block() finds nothing.
+c_block_around() {
+    local body rest
+    body="$(cat)"
+    rest="$(c_rest_of_block "$1" <<<"$body")"
+    [ -n "$rest" ] || return 0
+    c_depths <<<"$body" | CBA_PAT="$1" awk '
+    BEGIN { pat = ENVIRON["CBA_PAT"] }
+    {
+        t = index($0, "\t"); d[NR] = substr($0, 1, t - 1) + 0
+        l[NR] = substr($0, t + 1)
+    }
+    !at && index(l[NR], pat) { at = NR }
+    END {
+        for (i = at - 1; i > 1 && d[i] >= d[at]; i--) ;
+        for (; i >= 1 && i < at; i++) print l[i]
+    }'
+    printf '%s\n' "$rest"
+}
+
 # Everything below reads avd.c through strip_c_comments(), so check it first.
 section "comment stripper"
 STRIP_IN="$(cat <<'EOF'
@@ -252,6 +273,18 @@ if [ "$(c_rest_of_block start <<<"$CLOSE_IN" | incomplete_sites)" = "start(); =>
     pass "block matching keeps the code before a closing brace"
 else
     fail "block matching drops code before a closing brace - the checks below cannot be trusted"
+fi
+
+# A branch is read from its opening line, not from the line searched for,
+# and without what surrounds it.
+AROUND_IN="$(printf '%s\n' '{' 'r->incomplete = 1;' 'if (x) {' 'if (y) {' 'b();' '}' \
+    'r->incomplete = 2;' 'start();' 'c();' '} else {' 'r->incomplete = 3;' '}' '}')"
+if [ "$(c_block_around start <<<"$AROUND_IN" | tr '\n' ' ')" = \
+        'if (x) { if (y) { b(); } r->incomplete = 2; start(); c(); ' ] \
+    && [ -z "$(c_block_around missing <<<"$AROUND_IN")" ]; then
+    pass "block matching finds the whole branch around a line"
+else
+    fail "block matching misreads the branch around a line - the checks below cannot be trusted"
 fi
 
 # --- part 1: the invariant that is the entire point of the redesign ---
@@ -555,12 +588,13 @@ fi
 # - otherwise fail-closed would deny every large binary on a marked
 # mount. Skipping YARA over the same cap leaves no content verdict at
 # all, so that sets INCOMPLETE (both YARA over-cap branches are in the
-# site list above). Each branch must be found before its body counts.
+# site list above). Each branch must be found before its body counts, and
+# is read whole: the flag could be set before the log line as well.
 for msg in "skipping sha256 hash - file is" "file grew over the %d cap"; do
-    rest="$(c_rest_of_block "$msg" <<<"$SCAN_BODY")"
-    if [ -z "$rest" ]; then
+    branch="$(c_block_around "$msg" <<<"$SCAN_BODY")"
+    if [ -z "$branch" ]; then
         fail "scan_core()'s sha256 size-skip branch (\"$msg\") not found - the check would be vacuous"
-    elif [ -n "$(incomplete_sites <<<"$rest")" ]; then
+    elif [ -n "$(incomplete_sites <<<"$branch")" ]; then
         fail "scan_core()'s sha256 size skip (\"$msg\") sets incomplete - fail-closed would deny large binaries"
     else
         pass "scan_core()'s sha256 size skip (\"$msg\") keeps the result complete"
@@ -716,6 +750,11 @@ timeout_clamp_ok() {
     # cap's own assignment must be the only write from the cap on.
     [ "$(strip_c_strings <<<"$TIMEOUT_FLOOR" | count_secs_writes)" -eq 2 ] || return 1
     [ "$(strip_c_strings <<<"$TIMEOUT_CLAMP" | count_secs_writes)" -eq 1 ] || return 1
+    # Nor may its address be taken: a write through a pointer has no name
+    # to count. "&& secs" is not that; "x & secs" is rejected too, as the
+    # helper has no use for it.
+    ! grep -qE '(^|[^&])&[[:space:](]*\<secs\>' \
+        <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr '\n' ' ')" || return 1
     # The floor and cap do not notice a wrong unit (/ 100 for / 1000), so
     # the calculation has to be there as written, from the guard's return
     # to the floor with nothing in between.
