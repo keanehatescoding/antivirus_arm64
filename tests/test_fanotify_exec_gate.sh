@@ -40,7 +40,8 @@
 #
 # Usage:
 #   tests/test_fanotify_exec_gate.sh
-#   AV_FANOTIFY_LIVE_REQUIRED=1 tests/test_fanotify_exec_gate.sh   # CI
+#   AV_FANOTIFY_LIVE_REQUIRED=1 tests/test_fanotify_exec_gate.sh
+#   AV_FANOTIFY_STATIC_ONLY=1 tests/test_fanotify_exec_gate.sh     # CI lint
 #
 # AV_FANOTIFY_LIVE_REQUIRED=1 turns a skipped live half - no root, or a
 # kernel without CONFIG_FANOTIFY_ACCESS_PERMISSIONS - from a loud
@@ -50,11 +51,24 @@
 # fails: an unsupported kernel is not evidence about avd's code, but a
 # harness that ran and disagreed is.
 #
+# AV_FANOTIFY_STATIC_ONLY=1 runs part 1 only and says so: no harness is
+# built and nothing asks for root. It exists for the lint workflow, so
+# the static invariants are checked on every PR - before it they ran
+# only from the local pre-push hook, and three of them read a moved
+# function body unnoticed from #144 until #168. It cannot be combined with
+# AV_FANOTIFY_LIVE_REQUIRED=1, which asks for the opposite.
+#
 set -u
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD="$REPO_ROOT/userspace/avd/avd.c"
 LIVE_REQUIRED="${AV_FANOTIFY_LIVE_REQUIRED:-0}"
+STATIC_ONLY="${AV_FANOTIFY_STATIC_ONLY:-0}"
+
+if [ "$STATIC_ONLY" = "1" ] && [ "$LIVE_REQUIRED" = "1" ]; then
+    echo "AV_FANOTIFY_STATIC_ONLY=1 and AV_FANOTIFY_LIVE_REQUIRED=1 contradict each other" >&2
+    exit 2
+fi
 
 PASS=0
 FAIL=0
@@ -79,25 +93,207 @@ extract_c_func() { # $1 = file, $2 = function name
 # "must not contain" check false-positives on prose, and - worse - a
 # "must contain" check could pass on a comment while the code that was
 # supposed to do the thing had been deleted.
+#
+# Comment delimiters inside a string or character literal are text: a
+# message containing "/*" must not hide the code after it. Lines continued
+# with a backslash are joined first, as the compiler does.
 strip_c_comments() {
     awk '
+    /\\$/ { held = held substr($0, 1, length($0) - 1); next }
     {
-        line = $0; out = ""
+        line = held $0; out = ""; held = ""
         while (length(line) > 0) {
             if (in_c) {
                 idx = index(line, "*/")
-                if (idx == 0) { line = "" }
-                else { line = substr(line, idx + 2); in_c = 0 }
+                if (idx == 0) break
+                line = substr(line, idx + 2); in_c = 0
+            } else if (match(line, /^("([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047)/)) {
+                out = out substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+            } else if (substr(line, 1, 2) == "/*") {
+                # A comment counts as a space: return/**/x is not returnx.
+                out = out " "; line = substr(line, 3); in_c = 1
+            } else if (substr(line, 1, 2) == "//") {
+                break
             } else {
-                idx = index(line, "/*")
-                if (idx == 0) { out = out line; line = "" }
-                else { out = out substr(line, 1, idx - 1); line = substr(line, idx + 2); in_c = 1 }
+                out = out substr(line, 1, 1); line = substr(line, 2)
             }
         }
-        sub(/\/\/.*/, "", out)
         print out
     }'
 }
+# awk function: s with its string and character literals blanked to "", so
+# text inside them ("}", \047}\047) can not pass for code. Brace counting
+# and assignment matching read this.
+AWK_CODE='function code(s) {
+    gsub(/"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047/, "\"\"", s); return s
+}'
+strip_c_strings() { awk "$AWK_CODE"' { print code($0) }'; }
+# One line per mention of "incomplete" in a comment-stripped C body on
+# stdin (string literals do not count), giving the site's identity: the
+# statement or condition just before it, " => ", and the mention's own
+# line, so that a condition added on either one shows. Any mention, not
+# just "= true;": the flag can be set in many ways ("= 1", "|= x", through
+# a pointer), and scan_core() has no reason to touch it otherwise.
+# Whitespace is collapsed. Two mentions on one line print it twice.
+incomplete_sites() {
+    awk "$AWK_CODE"'
+    function trim(s) { gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+    { raw[NR] = $0 }
+    END {
+        for (i = 1; i <= NR; i++) {
+            line = code(raw[i]); n = 0
+            while (match(line, /incomplete/)) {
+                n++; line = substr(line, RSTART + RLENGTH)
+            }
+            if (n == 0) continue
+            # Walk back over blank lines to the previous statement, and
+            # take every line of it: stop at a line that ends one.
+            a = ""; j = i - 1; first = 1
+            while (j >= 1) {
+                t = trim(code(raw[j]))
+                if (t == "") { j--; continue }
+                if (!first && t ~ /[;{}:]$/) break
+                a = trim(raw[j]) (a == "" ? "" : " " a); first = 0; j--
+            }
+            for (k = 0; k < n; k++) print a " => " trim(raw[i])
+        }
+    }'
+}
+# Rest of the C block that contains the first line matching the fixed
+# string $1, from that line to just before the brace that closes it.
+# Empty when no line matches, or when that same line closes the block: the
+# caller must not take what is left of it for the whole block.
+c_rest_of_block() {
+    CRB_PAT="$1" awk "$AWK_CODE"'
+    BEGIN { pat = ENVIRON["CRB_PAT"] }
+    !on && index($0, pat) { on = 1; d = 0 }
+    on {
+        s = code($0)
+        for (c = 1; c <= length(s); c++) {
+            ch = substr(s, c, 1)
+            if (ch == "{") d++
+            else if (ch == "}" && --d < 0) {
+                if (seen) print substr(s, 1, c - 1)
+                exit
+            }
+        }
+        print; seen = 1
+    }'
+}
+# Brace depth before each line ("depth<TAB>line"), string literals
+# blanked; the function's own opening brace takes its body to depth 1.
+c_depths() {
+    awk "$AWK_CODE"'
+    {
+        printf "%d\t%s\n", d, $0
+        s = code($0)
+        for (c = 1; c <= length(s); c++) {
+            ch = substr(s, c, 1)
+            if (ch == "{") d++; else if (ch == "}") d--
+        }
+    }'
+}
+
+# The innermost C block around the first line matching the fixed string $1,
+# with the line that opens it. Empty when c_rest_of_block() finds nothing.
+c_block_around() {
+    local body rest
+    body="$(cat)"
+    rest="$(c_rest_of_block "$1" <<<"$body")"
+    [ -n "$rest" ] || return 0
+    # Remember where each open brace is; the innermost one at the matching
+    # line opens the block. On "} else {" the arm starts after the "}".
+    CBA_PAT="$1" awk "$AWK_CODE"'
+    BEGIN { pat = ENVIRON["CBA_PAT"] }
+    index($0, pat) {
+        if (n) print head[n]
+        for (i = at[n] + 1; n && i < NR; i++) print l[i]
+        exit
+    }
+    {
+        l[NR] = $0; s = code($0); from = 1
+        for (c = 1; c <= length(s); c++) {
+            ch = substr(s, c, 1)
+            if (ch == "{") { n++; at[n] = NR; head[n] = substr(s, from) }
+            else if (ch == "}") { if (n) n--; from = c + 1 }
+        }
+    }' <<<"$body"
+    printf '%s\n' "$rest"
+}
+
+# Everything below reads avd.c through strip_c_comments(), so check it first.
+section "comment stripper"
+STRIP_IN="$(cat <<'EOF'
+a("/* not // a \" comment"); /* gone */ b('"'); // gone "too"
+c('\''); /* gone "
+still gone */ d("*/"); e("one \
+/* two"); f();
+return/**/x;
+EOF
+)"
+STRIP_WANT="$(cat <<'EOF'
+a("/* not // a \" comment");   b('"');
+c('\'');
+ d("*/"); e("one /* two"); f();
+return x;
+EOF
+)"
+if [ "$(strip_c_comments <<<"$STRIP_IN" | sed 's/ *$//')" = "$STRIP_WANT" ]; then
+    pass "strip_c_comments() removes comments and keeps literals that look like them"
+else
+    fail "strip_c_comments() mangles code or keeps comments - the checks below cannot be trusted"
+    strip_c_comments <<<"$STRIP_IN" | sed 's/^/      /'
+fi
+
+# Braces and assignments in literals are not code, and must not end a block.
+BLOCK_IN="$(cat <<'EOF'
+if (x) {
+start('}', "}", '"', '\'');
+r->incomplete = true; g("r->incomplete = true;");
+}
+EOF
+)"
+if [ "$(c_rest_of_block start <<<"$BLOCK_IN" | incomplete_sites | wc -l)" -eq 1 ] \
+    && [ "$(c_depths <<<"$BLOCK_IN" | cut -f1 | tr -d '\n')" = "0111" ] \
+    && [ "$(strip_c_strings <<<"$BLOCK_IN" | sed -n 2p)" = 'start("", "", "", "");' ]; then
+    pass "block and assignment matching ignores string and character literals"
+else
+    fail "block and assignment matching reads literals as code - the checks below cannot be trusted"
+fi
+
+# However the flag is set, it is a site.
+missed=""
+for set in 'r->incomplete = 1;' 'r->incomplete=true;' 'r->incomplete |= x;' 'r.incomplete = !0;' 'f(&r->incomplete);'; do
+    [ "$(printf '%s\n' 'start();' "$set" | incomplete_sites)" = "start(); => $set" ] || missed+=" [$set]"
+done
+if [ -z "$missed" ]; then
+    pass "the incomplete flag is found however it is set"
+else
+    fail "the incomplete flag is not seen when set as$missed - the checks below cannot be trusted"
+fi
+
+# Code on the closing brace's own line still belongs to the block.
+CLOSE_IN="$(printf '%s\n' 'if (x) {' 'start();' 'r->incomplete = true; }' 'after();')"
+if [ "$(c_rest_of_block start <<<"$CLOSE_IN" | incomplete_sites)" = "start(); => r->incomplete = true;" ] \
+    && [ -z "$(c_rest_of_block start <<<'  } else { start(); }')" ]; then
+    pass "block matching keeps the code before a closing brace"
+else
+    fail "block matching drops code before a closing brace - the checks below cannot be trusted"
+fi
+
+# A branch is read from its opening line, not from the line searched for,
+# and without what surrounds it.
+AROUND_IN="$(printf '%s\n' '{' 'r->incomplete = 1;' 'if (x) {' 'if (y) {' 'b();' '}' \
+    'r->incomplete = 2;' 'start();' 'c();' '} else {' 'r->incomplete = 3;' '}' '}')"
+if [ "$(c_block_around start <<<"$AROUND_IN" | tr '\n' ' ')" = \
+        'if (x) { if (y) { b(); } r->incomplete = 2; start(); c(); ' ] \
+    && [ "$(c_block_around 'other();' <<<"${AROUND_IN/incomplete = 3;/incomplete = 3; other();}" \
+        | tr '\n' ' ')" = ' else { r->incomplete = 3; other(); ' ] \
+    && [ -z "$(c_block_around missing <<<"$AROUND_IN")" ]; then
+    pass "block matching finds the whole branch around a line"
+else
+    fail "block matching misreads the branch around a line - the checks below cannot be trusted"
+fi
 
 # --- part 1: the invariant that is the entire point of the redesign ---
 
@@ -354,36 +550,103 @@ else
     fail "fanexec_main() routes only $n_abort failure(s) through fanexec_abort() - expected >= 4"
 fi
 
-# The flag is only meaningful if perform_scan() actually raises it on
-# the paths that fail open. Checked against the real function body so
-# that deleting one of these branches shows up here rather than as a
-# quietly-permissive gate.
-SCAN_BODY="$(awk '/^static void perform_scan\(/{in_body=1} in_body{print} in_body && /^}/{exit}' "$AVD" | strip_c_comments)"
-n_incomplete="$(grep -c 'incomplete = true' <<<"$SCAN_BODY" || true)"
-if [ "$n_incomplete" -ge 6 ]; then
-    pass "perform_scan() flags its fail-open paths as incomplete ($n_incomplete sites)"
-else
-    fail "perform_scan() flags only $n_incomplete fail-open path(s) - expected >= 6"
+# The flag is only meaningful if the scan actually raises it on the
+# paths that fail open. Checked against the real function body so that
+# deleting one of these branches shows up here rather than as a
+# quietly-permissive gate. Since #144 those paths live in scan_core():
+# perform_scan() only dispatches (scan_dispatch(), in-process or to a
+# worker) and applies the side effects.
+SCAN_BODY="$(extract_c_func "$AVD" scan_core | strip_c_comments)"
+if [ -z "$SCAN_BODY" ]; then
+    # Every check below reads SCAN_BODY; an empty one would let the
+    # "must not contain" checks pass on nothing.
+    fail "scan_core() not found in avd.c - the checks below would be vacuous"
 fi
-# The size gates are policy, not failure: YARA still scans an
-# over-cap file, and treating it as inconclusive would make
-# fail-closed deny every large binary on a marked mount.
-if grep -B3 'incomplete = true' <<<"$SCAN_BODY" | grep -qE 'size_ok|== -2'; then
-    fail "a size gate is flagged incomplete - fail-closed would deny large binaries"
+# The fail-open sites, each named by the statement just before it and
+# the line that sets the flag (see incomplete_sites()). A list, not a count: a site removed and another
+# added keeps the count but not the list, and a string literal holding
+# the text is not a site. A change that adds, removes or rewords a
+# fail-open path on purpose updates this list in the same commit.
+EXPECTED_INCOMPLETE_SITES="$(cat <<'SITES'
+fprintf(stderr, "avd: sha256 of \"%s\" failed - hash unavailable\n", path); => out->incomplete = true;
+if (!compiled_rules) { => out->incomplete = true;
+fprintf(stderr, "avd: lseek(\"%s\", SEEK_SET) before YARA scan failed: " "%s - failing open\n", path, strerror(errno)); => out->incomplete = true;
+fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)owner_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE); => out->incomplete = true;
+fprintf(stderr, "avd: fstat(\"%s\") before YARA scan failed: %s - " "failing open\n", path, strerror(errno)); => out->incomplete = true;
+fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)yara_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE); => out->incomplete = true;
+fprintf(stderr, "avd: YARA snapshot budget exhausted - " "skipping YARA scan of \"%s\" (%zu bytes), failing open\n", path, scan_len); => out->incomplete = true;
+fprintf(stderr, "avd: malloc(%zu) for YARA scan of \"%s\" failed - " "failing open\n", scan_len, path); => out->incomplete = true;
+if (fstat(fd, &yara_st) != 0 || yara_st.st_size != 0) => out->incomplete = true;
+fprintf(stderr, "avd: yr_rules_scan_mem(\"%s\") failed: error %d\n", path, ret); => out->incomplete = true;
+fprintf(stderr, "avd: YARA scan of \"%s\" raced a file change " "(scanned %zu of %zu bytes) - marking incomplete\n", path, total, scan_len); => out->incomplete = true;
+fprintf(stderr, "avd: fuzzy hash of \"%s\" failed\n", path); => out->incomplete = true;
+fprintf(stderr, "avd: TLSH hash of \"%s\" failed\n", path); => out->incomplete = true;
+SITES
+)"
+ACTUAL_INCOMPLETE_SITES="$(incomplete_sites <<<"$SCAN_BODY")"
+if [ "$ACTUAL_INCOMPLETE_SITES" = "$EXPECTED_INCOMPLETE_SITES" ]; then
+    pass "scan_core() flags each of its $(wc -l <<<"$EXPECTED_INCOMPLETE_SITES") fail-open paths as incomplete"
 else
-    pass "size gates are not treated as scan failures"
+    fail "scan_core()'s fail-open sites differ from EXPECTED_INCOMPLETE_SITES (< expected, > actual) - a path lost its flag, or one was changed without updating the list"
+    diff <(echo "$EXPECTED_INCOMPLETE_SITES") <(echo "$ACTUAL_INCOMPLETE_SITES") | grep '^[<>]' | sed 's/^/      /'
 fi
-# Every other caller must keep the old fail-open behaviour: the field
-# is additive, and reading it anywhere else would change verdicts on
-# the netlink and on-demand paths.
-for fn in handle_scan_request cmd_scan; do
-    body="$(extract_c_func "$AVD" "$fn" | strip_c_comments)"
-    if [ -n "$body" ] && grep -q 'incomplete' <<<"$body"; then
-        fail "$fn() reads .incomplete - changes fail-open behaviour outside the gate"
+# The size skips differ, as docs/avd-socket-protocol.md says. Skipping
+# only the sha256 (file over the cap, or grown past it mid-read) is
+# policy, not failure: YARA still decides, so the result stays complete
+# - otherwise fail-closed would deny every large binary on a marked
+# mount. Skipping YARA over the same cap leaves no content verdict at
+# all, so that sets INCOMPLETE (both YARA over-cap branches are in the
+# site list above). Each branch must be found before its body counts, and
+# is read whole: the flag could be set before the log line as well.
+for msg in "skipping sha256 hash - file is" "file grew over the %d cap"; do
+    branch="$(c_block_around "$msg" <<<"$SCAN_BODY")"
+    if [ -z "$branch" ]; then
+        fail "scan_core()'s sha256 size-skip branch (\"$msg\") not found - the check would be vacuous"
+    elif [ -n "$(incomplete_sites <<<"$branch")" ]; then
+        fail "scan_core()'s sha256 size skip (\"$msg\") sets incomplete - fail-closed would deny large binaries"
     else
-        pass "$fn() is unchanged by the incomplete flag (still fails open)"
+        pass "scan_core()'s sha256 size skip (\"$msg\") keeps the result complete"
     fi
 done
+n_yara_cap="$(grep -c 'skipping YARA scan - file is .*over the %d cap' <<<"$ACTUAL_INCOMPLETE_SITES" || true)"
+if [ "$n_yara_cap" -eq 2 ]; then
+    pass "scan_core()'s YARA size skips (both) set incomplete"
+else
+    fail "scan_core() flags $n_yara_cap of its 2 YARA size skips as incomplete"
+fi
+# The netlink path must keep the old fail-open behaviour: the field is
+# additive, and reading it there would change the kernel's verdicts.
+body="$(extract_c_func "$AVD" handle_scan_request | strip_c_comments)"
+if [ -z "$body" ]; then
+    fail "handle_scan_request() not found in avd.c"
+elif grep -q 'incomplete' <<<"$(strip_c_strings <<<"$body")"; then
+    fail "handle_scan_request() reads .incomplete - changes fail-open behaviour outside the gate"
+else
+    pass "handle_scan_request() is unchanged by the incomplete flag (still fails open)"
+fi
+# The on-demand SCAN verb does read it, on purpose since #145: a CLEAN
+# that did not finish is reported as its own verdict word, INCOMPLETE
+# (docs/avd-socket-protocol.md, "SCAN verdicts"), and avctl exits 1 on
+# it. What must hold is that an unfinished scan is never reported as
+# CLEAN, while a detection still wins over an inconclusive layer.
+body="$(extract_c_func "$AVD" cmd_scan | strip_c_comments)"
+# The verdict word is a ternary chain that clang-format spreads over
+# lines, so match it on the body with whitespace collapsed: MALICIOUS
+# first, then INCOMPLETE, and CLEAN only as the last resort. Matched as
+# part of the whole reply, to the end of the function, so that it is the
+# word sent and not an expression whose value goes nowhere.
+SCAN_REPLY='write_all(fd, "COUNT 1\n", 8); snprintf(row, sizeof(row), "%s\t%s\t%d\t%s\n", '
+SCAN_REPLY+='result.verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : result.incomplete ? "INCOMPLETE" : "CLEAN", '
+SCAN_REPLY+='result.rule_name, result.score, result.sha256_hex); '
+SCAN_REPLY+='write_all(fd, row, strlen(row)); write_all(fd, "END\n", 4); }'
+body_flat="$(tr -s '[:space:]' ' ' <<<"$body")"
+if [ -z "$body" ]; then
+    fail "cmd_scan() not found in avd.c"
+elif [[ "${body_flat% }" == *"; $SCAN_REPLY" ]]; then
+    pass "cmd_scan() reports an unfinished scan as INCOMPLETE, never CLEAN"
+else
+    fail "cmd_scan() no longer maps result.incomplete to INCOMPLETE (after MALICIOUS) - an unfinished scan could read as CLEAN"
+fi
 
 # The QEMU fail-closed case (issue #51) forces an incomplete scan by
 # running avd with a 1s YARA budget. That only works if the budget is
@@ -411,11 +674,121 @@ fi
 # survives that shape of change. The tunable half is the point (the
 # fail-closed QEMU case sets a 1s budget): SCAN_TIMEOUT_SECS) must stay
 # absent so a hardcoded compiled-in default still fails here.
-if grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" | grep -q 'avd_scan_timeout_secs' \
-    && ! grep -A2 -m1 'yara_callback, &ctx,' <<<"$SCAN_BODY" | grep -q 'SCAN_TIMEOUT_SECS)'; then
-    pass "perform_scan() scans under the tunable budget, not the compiled-in default"
+# Since #145 the call (now in scan_core()) takes scan_yara_timeout_secs(),
+# which returns avd_scan_timeout_secs in-process and, in a scan worker,
+# shortens it to fit the request's deadline but never lengthens it. So
+# require that helper - the bare tunable would ignore the time a worker has
+# left - and hold the helper to the same rule: it must cap at the tunable
+# and must not reach for the compiled-in default. "Cap" means the whole
+# clamp, not
+# just its condition: the guarded line must assign the tunable, nothing
+# after it may touch secs again, and the function must return secs.
+# The one-second floor before it is held the same way: 0 would hand
+# YARA "no timeout at all" (see the tunable check below).
+# The timeout is compared as a whole argument, not searched for a name:
+# "avd_scan_timeout_secs - avd_scan_timeout_secs" is 0 and still contains
+# it. More than one such call gives several lines, which match neither.
+YARA_TIMEOUT_ARG="$(strip_c_strings <<<"$SCAN_BODY" | tr -s '[:space:]' ' ' \
+    | grep -oE 'yara_callback, &ctx, [^;]*;' \
+    | sed -E 's/^yara_callback, &ctx, //; s/ ?\) ?;$//' || true)"
+TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
+TIMEOUT_DEPTHS="$(c_depths <<<"$TIMEOUT_FN_BODY")"
+# Everything from the floor's / the cap's condition to the end of the
+# function.
+TIMEOUT_FLOOR="$(awk '/if \(secs < 1\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
+TIMEOUT_CLAMP="$(awk '/if \(secs > avd_scan_timeout_secs\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
+# Every write to secs, one per match rather than per line (so two on a
+# line count twice): plain and compound assignment, prefix and postfix
+# ++/--. Comparisons (==, <=, >=, !=) do not match.
+count_secs_writes() {
+    grep -oE '(\+\+|--)[[:space:]]*\<secs\>|\<secs[[:space:]]*(\+\+|--)|\<secs[[:space:]]*([-+*/%&|^]|<<|>>)?=([^=]|$)' \
+        | wc -l
+}
+# The line matching ERE $1 must occur exactly once in the helper, at its
+# top level (depth 1: not inside a block that might not run), right
+# after a line that ends a statement or block (not under a brace-less
+# "if (0)"), with a line matching ERE $2 next.
+timeout_guarded_once() {
+    # Patterns through the environment: awk -v would eat their backslashes.
+    TG_COND="$1" TG_BODY="$2" awk '
+    BEGIN { cond = ENVIRON["TG_COND"]; body = ENVIRON["TG_BODY"] }
+    # Split at the first tab only: the source line may be tab-indented. Its
+    # own tabs become spaces, as BusyBox awk reads no \t in cond and body.
+    {
+        t = index($0, "\t"); d[NR] = substr($0, 1, t - 1)
+        l[NR] = substr($0, t + 1); gsub(/\t/, " ", l[NR])
+    }
+    END {
+        for (i = 1; i <= NR; i++) if (l[i] ~ cond) { n++; at = i }
+        if (n != 1 || d[at] != 1 || l[at + 1] !~ body) exit 1
+        for (j = at - 1; j >= 1 && l[j] ~ /^[ \t]*$/; j--) ;
+        if (j < 1 || l[j] !~ /[;{}][ \t]*$/) exit 1
+    }' <<<"$TIMEOUT_DEPTHS"
+}
+# A tab-indented floor counts, but not under a tab-indented "if (0)".
+tab_floor_ok() { # $1 = line above the floor
+    TIMEOUT_DEPTHS="$(printf '%s\n' '{' "$1" $'\tif (secs < 1)' $'\t\tsecs = 1;' '}' | c_depths)" \
+        timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$'
+}
+if tab_floor_ok $'\tf();' && ! tab_floor_ok $'\tif (0)'; then
+    pass "the timeout check reads tab-indented lines"
 else
-    fail "perform_scan() does not use avd_scan_timeout_secs as its YARA budget"
+    fail "the timeout check misreads tab-indented lines - the check below cannot be trusted"
+fi
+# Remaining time in ms (one subtraction in ns, then one division), less the
+# reply margin, rounded up to seconds. Whitespace collapsed.
+TIMEOUT_CALC='return avd_scan_timeout_secs; clock_gettime(CLOCK_MONOTONIC, &now); '
+TIMEOUT_CALC+='left_ms = (long)(((long long)scanproc_child_deadline.tv_sec * 1000000000LL + '
+TIMEOUT_CALC+='(long long)scanproc_child_deadline.tv_nsec - '
+TIMEOUT_CALC+='((long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec)) / 1000000LL); '
+TIMEOUT_CALC+='secs = (left_ms - AVD_SCANPROC_REPLY_MARGIN_MS + 999) / 1000; if (secs < 1)'
+timeout_clamp_ok() {
+    # The in-process / no-deadline guard returns the tunable, and that is
+    # the only return of it: an earlier one would skip the deadline
+    # shortening for a worker. Two returns in all: that one and secs.
+    timeout_guarded_once '^[ \t]*if \(!scanproc_child_mode \|\| !scanproc_child_have_deadline\)[ \t]*$' \
+        '^[ \t]*return avd_scan_timeout_secs;[ \t]*$' || return 1
+    [ "$(grep -oE '\<return\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" | wc -l)" -eq 2 ] || return 1
+    # No goto: it could jump past the floor or the cap to the final return.
+    ! grep -qE '\<goto\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" || return 1
+    # Floor and cap: each once, unconditional, with its assignment.
+    timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$' || return 1
+    timeout_guarded_once '^[ \t]*if \(secs > avd_scan_timeout_secs\)[ \t]*$' \
+        '^[ \t]*secs = avd_scan_timeout_secs;[ \t]*$' || return 1
+    # Each condition, then its guarded assignment on the next line.
+    grep -A1 -E 'if \(secs < 1\)' <<<"$TIMEOUT_FLOOR" \
+        | tail -n1 | grep -qE '^[[:space:]]*secs = 1;[[:space:]]*$' || return 1
+    grep -A1 -E 'if \(secs > avd_scan_timeout_secs\)' <<<"$TIMEOUT_CLAMP" \
+        | tail -n1 | grep -qE '^[[:space:]]*secs = avd_scan_timeout_secs;[[:space:]]*$' || return 1
+    # From the floor on, exactly those two writes, the floor's first: the
+    # cap's own assignment must be the only write from the cap on.
+    [ "$(strip_c_strings <<<"$TIMEOUT_FLOOR" | count_secs_writes)" -eq 2 ] || return 1
+    [ "$(strip_c_strings <<<"$TIMEOUT_CLAMP" | count_secs_writes)" -eq 1 ] || return 1
+    # Nor may its address be taken: a write through a pointer has no name
+    # to count. "&& secs" is not that; "x & secs" is rejected too, as the
+    # helper has no use for it.
+    ! grep -qE '(^|[^&])&[[:space:](]*\<secs\>' \
+        <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr '\n' ' ')" || return 1
+    # The floor and cap do not notice a wrong unit (/ 100 for / 1000), so
+    # the calculation has to be there as written, from the guard's return
+    # to the floor with nothing in between.
+    [[ "$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr -s '[:space:]' ' ')" == *"$TIMEOUT_CALC"* ]] || return 1
+    # The clamped value is what is returned, by the last statement of the
+    # function and unconditionally: it follows a finished statement or block,
+    # not an "if (...)" or "else".
+    grep -qE '[;}] return (\(int\))?secs; \} ?$' \
+        <<<"$(strip_c_strings <<<"$TIMEOUT_CLAMP" | tr -s '[:space:]' ' ')"
+}
+if [ "$YARA_TIMEOUT_ARG" = "SCAN_TIMEOUT_SECS" ]; then
+    fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
+elif [ "$YARA_TIMEOUT_ARG" = "avd_scan_timeout_secs" ]; then
+    fail "scan_core() passes the bare tunable to YARA, ignoring the time a worker has left - use scan_yara_timeout_secs()"
+elif [ "$YARA_TIMEOUT_ARG" = "scan_yara_timeout_secs()" ] \
+    && timeout_clamp_ok \
+    && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
+    pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), clamped to [1, tunable])"
+else
+    fail "scan_core() does not bound YARA to [1, avd_scan_timeout_secs] seconds"
 fi
 # 0 would disable YARA's timeout entirely (verified: timeout=0 means no
 # limit), turning a typo into an unbounded scan holding a suspended
@@ -465,6 +838,15 @@ else
 fi
 
 # --- part 2: the mechanism, against a real kernel ---
+
+if [ "$STATIC_ONLY" = "1" ]; then
+    echo
+    echo "  (AV_FANOTIFY_STATIC_ONLY=1: live FAN_OPEN_EXEC_PERM checks not run)"
+    echo
+    echo "=== $PASS passed, $FAIL failed (static checks only) ==="
+    [ "$FAIL" -eq 0 ]
+    exit
+fi
 
 section "#2: live FAN_OPEN_EXEC_PERM behaviour"
 
@@ -519,6 +901,15 @@ else
         "${RUNNER[@]}" "$BUILD_DIR/fanotify_exec_gate" \
             "$BUILD_DIR/fanotify_cold_child" 2>&1 | sed 's/^/    /'
         rc="${PIPESTATUS[0]}"
+        # pkexec itself exits 126 when the authentication dialog is
+        # dismissed and 127 when it cannot authorize at all (no polkit
+        # agent - e.g. a push from a non-interactive session). Either way
+        # the harness never ran as root: that is "could not get root",
+        # the harness's own 77, not a harness that ran and disagreed.
+        if [ "${RUNNER[0]:-}" = "pkexec" ] && { [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; }; then
+            echo "  (pkexec could not authorize - exit $rc; treating as no root)"
+            rc=77
+        fi
         if [ "$rc" -eq 0 ]; then
             pass "live FAN_OPEN_EXEC_PERM checks (see output above)"
         else
