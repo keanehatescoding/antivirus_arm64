@@ -124,13 +124,15 @@ mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
 from the metadata file, which may have set-uid/set-gid bits that avd withheld.
 First check that the file at that path is the restored one (its directory may
 have been moved, as above) and that no newer quarantine entry is a hard link to
-it: setting the mode would unlock that entry too. Look again afterwards: if a
+it: setting the mode would unlock that entry too. Check avd's log as well: if
+another hard link to the file was restored after this one, that restore has set
+the owner and mode for both, so leave them. Look again afterwards: if a
 scan quarantined the file in the meantime (there is a newer entry, or the file
 is gone from that path), set that entry's file back to mode 0000.
 
 If the reply is `ERR file was moved back to its original path, but setting its
 owner failed ...`, the file is back with its mode but not its owner, and without
-any set-uid/set-gid bits. After the same first check, set the owner by hand to
+any set-uid/set-gid bits. After the same first checks, set the owner by hand to
 the one in avd's log. If both failed, the reply names the mode and the log gives
 both: set the owner first, as changing it can clear mode bits.
 
@@ -147,7 +149,9 @@ After an `OK`, check the owner and mode in these cases:
   mode. If two of them are quarantined, each has its own entry, but the later
   scan finds the file already locked down and records mode 0000. Restoring
   either entry sets the owner and mode for both, so restoring the later one
-  leaves the file at 0000, even if the other was restored before. avd does not
+  leaves the file at 0000, even if the other was restored before. Until the
+  mode is set, right after the move, the file is at the second path with the mode
+  it already has at the first. avd does not
   guess the earlier mode, because the owner may have set 0000 on purpose: set
   it by hand with `chmod`.
 
