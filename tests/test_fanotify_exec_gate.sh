@@ -201,17 +201,23 @@ c_block_around() {
     body="$(cat)"
     rest="$(c_rest_of_block "$1" <<<"$body")"
     [ -n "$rest" ] || return 0
-    c_depths <<<"$body" | CBA_PAT="$1" awk '
+    # Remember where each open brace is; the innermost one at the matching
+    # line opens the block. On "} else {" the arm starts after the "}".
+    CBA_PAT="$1" awk "$AWK_CODE"'
     BEGIN { pat = ENVIRON["CBA_PAT"] }
-    {
-        t = index($0, "\t"); d[NR] = substr($0, 1, t - 1) + 0
-        l[NR] = substr($0, t + 1)
+    index($0, pat) {
+        if (n) print head[n]
+        for (i = at[n] + 1; n && i < NR; i++) print l[i]
+        exit
     }
-    !at && index(l[NR], pat) { at = NR }
-    END {
-        for (i = at - 1; i > 1 && d[i] >= d[at]; i--) ;
-        for (; i >= 1 && i < at; i++) print l[i]
-    }'
+    {
+        l[NR] = $0; s = code($0); from = 1
+        for (c = 1; c <= length(s); c++) {
+            ch = substr(s, c, 1)
+            if (ch == "{") { n++; at[n] = NR; head[n] = substr(s, from) }
+            else if (ch == "}") { if (n) n--; from = c + 1 }
+        }
+    }' <<<"$body"
     printf '%s\n' "$rest"
 }
 
@@ -281,6 +287,8 @@ AROUND_IN="$(printf '%s\n' '{' 'r->incomplete = 1;' 'if (x) {' 'if (y) {' 'b();'
     'r->incomplete = 2;' 'start();' 'c();' '} else {' 'r->incomplete = 3;' '}' '}')"
 if [ "$(c_block_around start <<<"$AROUND_IN" | tr '\n' ' ')" = \
         'if (x) { if (y) { b(); } r->incomplete = 2; start(); c(); ' ] \
+    && [ "$(c_block_around 'other();' <<<"${AROUND_IN/incomplete = 3;/incomplete = 3; other();}" \
+        | tr '\n' ' ')" = ' else { r->incomplete = 3; other(); ' ] \
     && [ -z "$(c_block_around missing <<<"$AROUND_IN")" ]; then
     pass "block matching finds the whole branch around a line"
 else
@@ -624,11 +632,17 @@ fi
 body="$(extract_c_func "$AVD" cmd_scan | strip_c_comments)"
 # The verdict word is a ternary chain that clang-format spreads over
 # lines, so match it on the body with whitespace collapsed: MALICIOUS
-# first, then INCOMPLETE, and CLEAN only as the last resort.
+# first, then INCOMPLETE, and CLEAN only as the last resort. Matched as
+# part of the whole reply, to the end of the function, so that it is the
+# word sent and not an expression whose value goes nowhere.
+SCAN_REPLY='write_all(fd, "COUNT 1\n", 8); snprintf(row, sizeof(row), "%s\t%s\t%d\t%s\n", '
+SCAN_REPLY+='result.verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : result.incomplete ? "INCOMPLETE" : "CLEAN", '
+SCAN_REPLY+='result.rule_name, result.score, result.sha256_hex); '
+SCAN_REPLY+='write_all(fd, row, strlen(row)); write_all(fd, "END\n", 4); }'
 body_flat="$(tr -s '[:space:]' ' ' <<<"$body")"
 if [ -z "$body" ]; then
     fail "cmd_scan() not found in avd.c"
-elif grep -qF 'result.verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : result.incomplete ? "INCOMPLETE" : "CLEAN"' <<<"$body_flat"; then
+elif [[ "${body_flat% }" == *"; $SCAN_REPLY" ]]; then
     pass "cmd_scan() reports an unfinished scan as INCOMPLETE, never CLEAN"
 else
     fail "cmd_scan() no longer maps result.incomplete to INCOMPLETE (after MALICIOUS) - an unfinished scan could read as CLEAN"
@@ -759,8 +773,11 @@ timeout_clamp_ok() {
     # the calculation has to be there as written, from the guard's return
     # to the floor with nothing in between.
     [[ "$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr -s '[:space:]' ' ')" == *"$TIMEOUT_CALC"* ]] || return 1
-    # The clamped value is what is returned.
-    grep -qE 'return (\(int\))?secs;' <<<"$(strip_c_strings <<<"$TIMEOUT_CLAMP")"
+    # The clamped value is what is returned, by the last statement of the
+    # function and unconditionally: it follows a finished statement or block,
+    # not an "if (...)" or "else".
+    grep -qE '[;}] return (\(int\))?secs; \} ?$' \
+        <<<"$(strip_c_strings <<<"$TIMEOUT_CLAMP" | tr -s '[:space:]' ' ')"
 }
 if [ "$YARA_TIMEOUT_ARG" = "SCAN_TIMEOUT_SECS" ]; then
     fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
