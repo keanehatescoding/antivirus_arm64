@@ -106,12 +106,54 @@ and avctl); the GUI mirrors the decode side in
 | `VERDICTS RECENT <n>` | any, filtered | up to `n` most-recent rows *the caller owns* (newest first): `id\ttimestamp\tpid\tpath\tsha256\tverdict(CLEAN/MALICIOUS)\trule_name\tscore\ton_demand(0/1)` (`path`/`rule_name` percent-escaped - decode after splitting) |
 | `QUARANTINE LIST` | any, filtered | one row per quarantined file *the caller owns*: `id\toriginal_path\ttimestamp\trule_name\tsha256` (`id`/`original_path`/`rule_name` percent-escaped - decode after splitting) |
 | `SCAN <absolute-path>` | **root** | 1 row: `verdict(CLEAN/MALICIOUS/INCOMPLETE)\trule_name\tscore\tsha256` (see "`SCAN` verdicts" below; `sha256` is empty when no hash was computed) |
-| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows |
-| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows |
+| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows; `ERR another restore or delete of this entry is in progress` while one is; `ERR a scan is still quarantining a file - nothing was changed, try again` after waiting 10 s for one; `ERR the restore took too long - nothing was changed, try again` if 25 s pass before the move starts |
+| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows; refused like `RESTORE` while another is in progress |
 
 `<id>` is a quarantined file's basename with the `.quarantined` suffix
 stripped (exactly what `QUARANTINE LIST` returns in its first field) -
 not a path, must not contain `/`.
+
+`OK` to `QUARANTINE RESTORE` means the file is back in its original directory,
+as looked up when the restore started. If someone moves or replaces that
+directory before the restore is done, the file is in the moved one, not at the
+original path. A move that has started is not called off, so on a stalled
+filesystem it can still finish after the client gave up waiting.
+
+If the reply is `ERR file was moved back to its original path, but setting its
+mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
+from the metadata file, which may have set-uid/set-gid bits that avd withheld.
+First check that the file at that path is the restored one (its directory may
+have been moved, as above) and that no newer quarantine entry is a hard link to
+it: setting the mode would unlock that entry too. Check avd's log as well: if
+another hard link to the file was restored after this one, that restore has set
+the owner and mode for both, so leave them. Look again afterwards: if a
+scan quarantined the file in the meantime (there is a newer entry, or the file
+is gone from that path), set that entry's file back to mode 0000.
+
+If the reply is `ERR file was moved back to its original path, but setting its
+owner failed ...`, the file is back with its mode but not its owner, and without
+any set-uid/set-gid bits. After the same first checks, set the owner by hand to
+the one in avd's log. If both failed, the reply names the mode and the log gives
+both: set the owner first, as changing it can clear mode bits.
+
+After an `OK`, check the owner and mode in these cases:
+
+- **Set-uid/set-gid.** These bits come back only on a file owned by root
+  (avd's own user) that is unchanged since the scan (same SHA-256) and that no
+  process still has open for writing. Otherwise, or if the scan recorded no
+  SHA-256 (as for files over 256 MiB), the file is restored without them and
+  avd logs why. If it passes that check but is touched before it is moved, the
+  reply is `ERR the quarantined file changed while it was being checked - it is
+  still quarantined, try again`.
+- **Files with several hard links.** Links to one file share its owner and
+  mode. If two of them are quarantined, each has its own entry, but the later
+  scan finds the file already locked down and records mode 0000. Restoring
+  either entry sets the owner and mode for both, so restoring the later one
+  leaves the file at 0000, even if the other was restored before. Until the
+  mode is set, right after the move, the file is at the second path with the mode
+  it already has at the first. avd does not
+  guess the earlier mode, because the owner may have set 0000 on purpose: set
+  it by hand with `chmod`.
 
 ## Authorization
 
