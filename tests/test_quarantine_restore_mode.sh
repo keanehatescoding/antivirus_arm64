@@ -435,12 +435,15 @@ int main(int argc, char **argv) {
   snprintf(what, sizeof(what),
            "failed chown: 6755 is restored as 0755 (got %04o)",
            (unsigned)got);
-  check(rc == 0 && got == 0755, what);
+  check(rc != 0 && got == 0755, what);
 
   /* The whole command: still 0000 when the rename is issued, seen through
    * a surviving hard link, and still 0000 if the rename fails. Then the
-   * same with a failing chmod: reported, and the sidecar is kept. */
-  for (int fail = 2; fail >= 0; fail--) {
+   * same with a failing chmod (2) or chown (3): reported, and the sidecar
+   * is kept. */
+  for (int fail = 3; fail >= 0; fail--) {
+    static const char *const label[] = {"restore", "failed rename",
+                                        "failed chmod", "failed chown"};
     char entry[PATH_MAX], alias[PATH_MAX];
     struct stat st;
 
@@ -462,6 +465,7 @@ int main(int argc, char **argv) {
     quarantine_dir = dir;
     rename_errno = fail == 1 ? EXDEV : 0;
     fchmod_errno = fail == 2 ? EIO : 0;
+    fchown_errno = fail == 3 ? EPERM : 0;
     meta_unlinked = locked_at_rename = locked_at_chmod = false;
     probing = fail != 1; /* a failed rename never gets to the chmod */
     probes_run = probes_refused = others_refused = 0;
@@ -470,14 +474,16 @@ int main(int argc, char **argv) {
     got = stat(alias, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
     snprintf(what, sizeof(what),
              "%s: alias at %04o when renamed, %04o after",
-             fail == 2 ? "failed chmod" : fail ? "failed rename" : "restore",
-             (unsigned)mode_at_rename,
-             (unsigned)got);
+             label[fail], (unsigned)mode_at_rename, (unsigned)got);
     check(mode_at_rename == (me == 0 ? 0 : 0400) &&
-              got == (fail ? mode_at_rename : 04755) &&
+              got == (fail == 3 ? 0755 : fail ? mode_at_rename : 04755) &&
               strncmp(reply, fail ? "ERR" : "OK", 2) == 0,
           what);
     check(meta_unlinked == !fail, "  sidecar removed only on success");
+    if (fail >= 2)
+      check(strstr(reply, fail == 2 ? "its mode failed"
+                                    : "its owner failed") != NULL,
+            "  and the reply says what to set by hand");
     check(locked_at_rename && (fail == 1 || locked_at_chmod) && !quarantine_holds,
           "  inode held from rename to chmod, then released");
     if (fail != 1)
@@ -746,6 +752,9 @@ int main(int argc, char **argv) {
     snprintf(want, sizeof(want), "to %u:%u failed", (unsigned)me,
              (unsigned)mygid);
     check(strstr(buf, want) != NULL, "  and the owner that was not set");
+    snprintf(want, sizeof(want), "moved back to \"%s\", but setting its owner",
+             cur_meta.original_path);
+    check(strstr(buf, want) != NULL, "  and where the file is");
   }
 
   printf("quarantine restore mode: %s\n", fails ? "FAILED" : "all passed");

@@ -5443,11 +5443,10 @@ struct restore_outcome {
  * target of their choosing. The fd always names the exact inode opened
  * earlier, whatever original_path has become.
  *
- * A failed fchown() is not fatal: the file keeps whatever owner it has -
- * root, when the quarantine had to copy rather than link it. Its
- * set-uid/set-gid bits are then NOT put back, which would turn a user's
- * set-uid file into a set-uid-root one. Returns -1 only if fchmod()
- * fails. */
+ * After a failed fchown() the mode is still set: the file keeps whatever
+ * owner it has - root, when the quarantine had to copy rather than link it.
+ * Its set-uid/set-gid bits are then NOT put back, which would turn a user's
+ * set-uid file into a set-uid-root one. Returns -1 if either call fails. */
 static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
                                   struct restore_outcome *out) {
   out->mode = meta->original_mode & 07777;
@@ -5458,9 +5457,8 @@ static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
   }
   if (fchmod(qfd, out->mode) != 0) {
     out->chmod_errno = errno;
-    return -1;
   }
-  return 0;
+  return out->chown_errno || out->chmod_errno ? -1 : 0;
 }
 
 /* Logs what restore_owner_and_mode() could not do. Called with the inode no
@@ -5477,10 +5475,10 @@ static void log_restore_outcome(int qfd, const struct quarantine_meta *meta,
     snprintf(esc_orig, sizeof(esc_orig), "?");
   if (out->chown_errno)
     fprintf(stderr,
-            "avd: quarantine restore: fchown of \"%s\" to %u:%u failed: %s (file "
-            "is restored under its current owner, without "
-            "set-uid/set-gid)\n",
-            esc_dest, (unsigned)meta->original_uid,
+            "avd: quarantine restore: \"%s\" was moved back to \"%s\", but "
+            "setting its owner to %u:%u failed: %s (set it by hand; "
+            "set-uid/set-gid withheld; metadata kept in quarantine)\n",
+            esc_dest, esc_orig, (unsigned)meta->original_uid,
             (unsigned)meta->original_gid, strerror(out->chown_errno));
   if (out->chmod_errno) {
     /* The mode to set by hand is this one, not the sidecar's, which may have
@@ -5759,8 +5757,13 @@ static const char *quarantine_restore(const char *id) {
     if (rc != 0)
       /* The sidecar stays: it is the record of the intended owner for
        * whoever finishes this by hand. */
-      return "file was moved back to its original path, but setting "
-             "its mode failed - see avd's log for the mode to set manually";
+      return outcome.chmod_errno
+                 ? "file was moved back to its original path, but setting "
+                   "its mode failed - see avd's log for the mode to set "
+                   "manually"
+                 : "file was moved back to its original path, but setting "
+                   "its owner failed - see avd's log for the owner to set "
+                   "manually";
   }
 
   unlink(meta_path);
