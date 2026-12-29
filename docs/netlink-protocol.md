@@ -121,15 +121,25 @@ by watching your own shell die.
 **A fail-closed kill applies only to the image that went unverified.**
 Because the kill comes asynchronously, the process may already have
 exec'd something else by the time the work item gets no verdict. av.ko
-records the task's `self_exec_id` at the exec hook. If the task has
-exec'd again since, a fail-closed kill is skipped and logged as
-`event=suppressed action=none type=fail-closed ... superseded=exec`,
-and the new image is judged by its own exec's work item. This applies
-to no-verdict kills only. A file the daemon or a signature *convicted*
-did run, so the process is killed whatever it runs now: exec'ing
-something harmless straight after must not be a way out. A script
-exec'd through its interpreter commits once and a failed exec not at
-all, so neither counts as exec'ing again.
+then skips the fail-closed kill and logs
+`event=suppressed action=none type=fail-closed ... superseded=exec`.
+It recognizes a later exec by the task's `self_exec_id`, recorded at the
+exec hook; a script exec'd through its interpreter counts once, and an
+exec that failed, or lost to another thread's, is not mistaken for the
+one that succeeded. This applies to no-verdict kills only. A file the
+daemon or a signature *convicted* did run, so the process is killed
+whatever it runs now: exec'ing something harmless straight after must
+not be a way out.
+
+The new image is judged by its own exec's work item, **if it has one**.
+An exec that arrives while `av_max_inflight_work` is used up, or whose
+work item cannot be allocated, is not scanned and gets no verdict under
+either policy, fail-closed included. If such an exec replaces an image
+whose verdict is still pending, the pending fail-closed kill is skipped
+as above and the new image runs unjudged by av.ko. Killing it for its
+predecessor's missing verdict would not fix that: it would hit an
+arbitrary image, and only when a predecessor happened to be pending.
+avd's fanotify exec gate does not depend on this budget.
 
 ## Commands
 

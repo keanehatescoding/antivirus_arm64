@@ -442,7 +442,8 @@ jobs:
           fi
 
           # A fail-closed (no-verdict) kill must not land on an image the
-          # process exec'd after the one that went unverified.
+          # process exec'd after the one that went unverified, and must
+          # still land on one that a non-leader thread exec'd.
           if ! grep -q "QEMU_TEST: fail-closed successor-image check passed" \
                serial.log; then
             echo "::error::init reported PASS but the fail-closed" \
