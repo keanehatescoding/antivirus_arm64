@@ -5826,6 +5826,9 @@ static int fanexec_init(void) {
       continue;
     }
     printf("avd: fanotify exec gate watching mount \"%s\"\n", tok);
+    /* stdout is block-buffered under systemd; the documented restart check
+     * looks for this line in the log. */
+    fflush(stdout);
     marked++;
   }
   free(marks);

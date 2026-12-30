@@ -325,7 +325,13 @@ it gets there.
     daemon. Unhardened mode then scans in the daemon. Hardened mode reports
     no verdict for every scan, at once rather than at the request
     deadline (no replacement can come, so nothing queues for one), and
-    within about a second starts avd's ordinary shutdown. avd exits with
+    within about a second starts avd's ordinary shutdown. Both can come
+    later if the supervisor dies while a replacement is being started and
+    that worker is stuck in uninterruptible I/O: the loss is noticed only
+    when the wait for it ends (up to about 12 s for its ready report, or
+    about 32 s for its probe scan). Until then a scan that finds no worker
+    alive waits, at most until its own deadline, and then ends with no
+    verdict. avd exits with
     status 1 once in-flight scans have drained, which can take longer than
     their request deadline (a worker that missed it gets up to 2 s more to
     exit), and `Restart=on-failure` in the shipped unit starts it again
@@ -333,7 +339,9 @@ it gets there.
     policy applies. The exception is a running fanotify exec gate with
     `AVD_FANOTIFY_FAIL_CLOSED=1`: stopping avd would release pending exec
     events as allowed and leave the marked mounts ungated until the
-    restart, so avd stays up instead and every gated exec is denied. That
+    restart, so avd stays up instead and denies every exec event it
+    receives (if the fanotify queue overflows, the kernel allows the
+    affected execs without asking avd; see `overflows` above). That
     can include `systemctl` itself when `/` is marked, so the log line names
     a recovery that runs nothing new: send avd `SIGTERM` from a process
     that is already running, e.g. `kill -TERM <pid>` as a builtin of an
@@ -353,14 +361,18 @@ it gets there.
     requests; nothing goes back to scan what already ran. To act on
     those execs, use `avctl policy set fail-closed`, which kills the
     process (read the warnings about it in `netlink-protocol.md`), the
-    fail-closed gate, which denies the exec, or both. The kernel
+    fail-closed gate, which denies the exec, or both. Neither covers
+    everything: the kernel policy never kills PID 1 or a process whose
+    executable is on the protected-path list, and the gate cannot deny
+    execs lost to a fanotify queue overflow. The kernel
     policy needs an `av.ko` that sends file identity: an older one is
     answered `CLEAN` when there is no verdict, whatever the policy says.
     With the fail-closed gate, also plan for losing the supervisor:
-    - *Have a way in first.* Every gated exec is denied until avd is
-      restarted, so a new login may be impossible, `ssh` included. Keep a
-      root shell open that you can reach, or another control that needs no
-      new exec from a marked mount, and check it before enabling the gate.
+    - *Have a way in first.* The gate denies every exec event it
+      receives until avd is restarted, so a new login may be impossible,
+      `ssh` included. Keep a root shell open that you can reach, or another
+      control that needs no new exec from a marked mount, and check it
+      before enabling the gate.
     - *The restart itself is a gap.* Once avd exits, pending execs are
       allowed and the mounts are unmarked until the new daemon has waited
       out `RestartSec` (5 s in the shipped unit), started its workers and
