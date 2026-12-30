@@ -80,9 +80,11 @@ section() { echo; echo "== $1 =="; }
 # Same scoped-extraction discipline as test_regression_10_14.sh: every
 # assertion runs against the body of the exact function it pins, never
 # the whole file, so a matching token elsewhere cannot mask a
-# regression at the real site.
+# regression at the real site. The name must be the whole identifier before
+# the line's first "(": not the end of a longer one (legacy_scan_core), nor
+# a call in a one-line wrapper.
 extract_c_func() { # $1 = file, $2 = function name
-    awk -v fn="$2" 'index($0, fn "(") && /^static/ {in_body=1} in_body{print} in_body && /^}/{exit}' "$1"
+    awk -v fn="$2" '$0 ~ ("^static[^(]*[^A-Za-z0-9_(]" fn "[(]") {in_body=1} in_body{print} in_body && /^}/{exit}' "$1"
 }
 
 # Comments are stripped before any assertion runs. This is not
@@ -180,20 +182,6 @@ c_rest_of_block() {
         print; seen = 1
     }'
 }
-# Brace depth before each line ("depth<TAB>line"), string literals
-# blanked; the function's own opening brace takes its body to depth 1.
-c_depths() {
-    awk "$AWK_CODE"'
-    {
-        printf "%d\t%s\n", d, $0
-        s = code($0)
-        for (c = 1; c <= length(s); c++) {
-            ch = substr(s, c, 1)
-            if (ch == "{") d++; else if (ch == "}") d--
-        }
-    }'
-}
-
 # The innermost C block around the first line matching the fixed string $1,
 # with the line that opens it. Empty when c_rest_of_block() finds nothing.
 c_block_around() {
@@ -221,7 +209,25 @@ c_block_around() {
     printf '%s\n' "$rest"
 }
 
-# Everything below reads avd.c through strip_c_comments(), so check it first.
+# Everything below reads avd.c through extract_c_func() and
+# strip_c_comments(), so check them first.
+section "function extraction"
+FUNC_IN="$(cat <<'EOF'
+static int legacy_scan(int a) {
+  return 1;
+}
+static int wrap(int a) { return scan(a); }
+static int *scan(int a) {
+  return 2;
+}
+EOF
+)"
+if [ "$(extract_c_func <(echo "$FUNC_IN") scan)" = "$(tail -n 3 <<<"$FUNC_IN")" ]; then
+    pass "extract_c_func() matches the whole function name"
+else
+    fail "extract_c_func() picks a function that only contains the name - the checks below cannot be trusted"
+fi
+
 section "comment stripper"
 STRIP_IN="$(cat <<'EOF'
 a("/* not // a \" comment"); /* gone */ b('"'); // gone "too"
@@ -254,7 +260,6 @@ r->incomplete = true; g("r->incomplete = true;");
 EOF
 )"
 if [ "$(c_rest_of_block start <<<"$BLOCK_IN" | incomplete_sites | wc -l)" -eq 1 ] \
-    && [ "$(c_depths <<<"$BLOCK_IN" | cut -f1 | tr -d '\n')" = "0111" ] \
     && [ "$(strip_c_strings <<<"$BLOCK_IN" | sed -n 2p)" = 'start("", "", "", "");' ]; then
     pass "block and assignment matching ignores string and character literals"
 else
@@ -679,12 +684,9 @@ fi
 # shortens it to fit the request's deadline but never lengthens it. So
 # require that helper - the bare tunable would ignore the time a worker has
 # left - and hold the helper to the same rule: it must cap at the tunable
-# and must not reach for the compiled-in default. "Cap" means the whole
-# clamp, not
-# just its condition: the guarded line must assign the tunable, nothing
-# after it may touch secs again, and the function must return secs.
-# The one-second floor before it is held the same way: 0 would hand
-# YARA "no timeout at all" (see the tunable check below).
+# and must not reach for the compiled-in default. The one-second floor
+# matters as much: 0 would hand YARA "no timeout at all" (see the tunable
+# check below).
 # The timeout is compared as a whole argument, not searched for a name:
 # "avd_scan_timeout_secs - avd_scan_timeout_secs" is 0 and still contains
 # it. More than one such call gives several lines, which match neither.
@@ -692,100 +694,44 @@ YARA_TIMEOUT_ARG="$(strip_c_strings <<<"$SCAN_BODY" | tr -s '[:space:]' ' ' \
     | grep -oE 'yara_callback, &ctx, [^;]*;' \
     | sed -E 's/^yara_callback, &ctx, //; s/ ?\) ?;$//' || true)"
 TIMEOUT_FN_BODY="$(extract_c_func "$AVD" scan_yara_timeout_secs | strip_c_comments)"
-TIMEOUT_DEPTHS="$(c_depths <<<"$TIMEOUT_FN_BODY")"
-# Everything from the floor's / the cap's condition to the end of the
-# function.
-TIMEOUT_FLOOR="$(awk '/if \(secs < 1\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
-TIMEOUT_CLAMP="$(awk '/if \(secs > avd_scan_timeout_secs\)/ {f = 1} f' <<<"$TIMEOUT_FN_BODY")"
-# Every write to secs, one per match rather than per line (so two on a
-# line count twice): plain and compound assignment, prefix and postfix
-# ++/--. Comparisons (==, <=, >=, !=) do not match.
-count_secs_writes() {
-    grep -oE '(\+\+|--)[[:space:]]*\<secs\>|\<secs[[:space:]]*(\+\+|--)|\<secs[[:space:]]*([-+*/%&|^]|<<|>>)?=([^=]|$)' \
-        | wc -l
+# The helper is compared whole, with comments gone and whitespace
+# collapsed. It is short, and there is always one more way to break it that
+# a pattern misses: "(secs) = 999;", a write through &secs, a goto past the
+# cap, a wrong unit. A change made on purpose updates this text in the same
+# commit, and must keep the result within [1, avd_scan_timeout_secs].
+EXPECTED_TIMEOUT_FN="$(tr -s '[:space:]' ' ' <<'EOF'
+static int scan_yara_timeout_secs(void) {
+  struct timespec now;
+  long left_ms, secs;
+
+  if (!scanproc_child_mode || !scanproc_child_have_deadline)
+    return avd_scan_timeout_secs;
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  left_ms = (long)(((long long)scanproc_child_deadline.tv_sec *
+                        1000000000LL +
+                    (long long)scanproc_child_deadline.tv_nsec -
+                    ((long long)now.tv_sec * 1000000000LL +
+                     (long long)now.tv_nsec)) /
+                   1000000LL);
+  secs = (left_ms - AVD_SCANPROC_REPLY_MARGIN_MS + 999) / 1000;
+  if (secs < 1)
+    secs = 1;
+  if (secs > avd_scan_timeout_secs)
+    secs = avd_scan_timeout_secs;
+  return (int)secs;
 }
-# The line matching ERE $1 must occur exactly once in the helper, at its
-# top level (depth 1: not inside a block that might not run), right
-# after a line that ends a statement or block (not under a brace-less
-# "if (0)"), with a line matching ERE $2 next.
-timeout_guarded_once() {
-    # Patterns through the environment: awk -v would eat their backslashes.
-    TG_COND="$1" TG_BODY="$2" awk '
-    BEGIN { cond = ENVIRON["TG_COND"]; body = ENVIRON["TG_BODY"] }
-    # Split at the first tab only: the source line may be tab-indented. Its
-    # own tabs become spaces, as BusyBox awk reads no \t in cond and body.
-    {
-        t = index($0, "\t"); d[NR] = substr($0, 1, t - 1)
-        l[NR] = substr($0, t + 1); gsub(/\t/, " ", l[NR])
-    }
-    END {
-        for (i = 1; i <= NR; i++) if (l[i] ~ cond) { n++; at = i }
-        if (n != 1 || d[at] != 1 || l[at + 1] !~ body) exit 1
-        for (j = at - 1; j >= 1 && l[j] ~ /^[ \t]*$/; j--) ;
-        if (j < 1 || l[j] !~ /[;{}][ \t]*$/) exit 1
-    }' <<<"$TIMEOUT_DEPTHS"
-}
-# A tab-indented floor counts, but not under a tab-indented "if (0)".
-tab_floor_ok() { # $1 = line above the floor
-    TIMEOUT_DEPTHS="$(printf '%s\n' '{' "$1" $'\tif (secs < 1)' $'\t\tsecs = 1;' '}' | c_depths)" \
-        timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$'
-}
-if tab_floor_ok $'\tf();' && ! tab_floor_ok $'\tif (0)'; then
-    pass "the timeout check reads tab-indented lines"
-else
-    fail "the timeout check misreads tab-indented lines - the check below cannot be trusted"
-fi
-# Remaining time in ms (one subtraction in ns, then one division), less the
-# reply margin, rounded up to seconds. Whitespace collapsed.
-TIMEOUT_CALC='return avd_scan_timeout_secs; clock_gettime(CLOCK_MONOTONIC, &now); '
-TIMEOUT_CALC+='left_ms = (long)(((long long)scanproc_child_deadline.tv_sec * 1000000000LL + '
-TIMEOUT_CALC+='(long long)scanproc_child_deadline.tv_nsec - '
-TIMEOUT_CALC+='((long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec)) / 1000000LL); '
-TIMEOUT_CALC+='secs = (left_ms - AVD_SCANPROC_REPLY_MARGIN_MS + 999) / 1000; if (secs < 1)'
-timeout_clamp_ok() {
-    # The in-process / no-deadline guard returns the tunable, and that is
-    # the only return of it: an earlier one would skip the deadline
-    # shortening for a worker. Two returns in all: that one and secs.
-    timeout_guarded_once '^[ \t]*if \(!scanproc_child_mode \|\| !scanproc_child_have_deadline\)[ \t]*$' \
-        '^[ \t]*return avd_scan_timeout_secs;[ \t]*$' || return 1
-    [ "$(grep -oE '\<return\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" | wc -l)" -eq 2 ] || return 1
-    # No goto: it could jump past the floor or the cap to the final return.
-    ! grep -qE '\<goto\>' <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY")" || return 1
-    # Floor and cap: each once, unconditional, with its assignment.
-    timeout_guarded_once '^[ \t]*if \(secs < 1\)[ \t]*$' '^[ \t]*secs = 1;[ \t]*$' || return 1
-    timeout_guarded_once '^[ \t]*if \(secs > avd_scan_timeout_secs\)[ \t]*$' \
-        '^[ \t]*secs = avd_scan_timeout_secs;[ \t]*$' || return 1
-    # Each condition, then its guarded assignment on the next line.
-    grep -A1 -E 'if \(secs < 1\)' <<<"$TIMEOUT_FLOOR" \
-        | tail -n1 | grep -qE '^[[:space:]]*secs = 1;[[:space:]]*$' || return 1
-    grep -A1 -E 'if \(secs > avd_scan_timeout_secs\)' <<<"$TIMEOUT_CLAMP" \
-        | tail -n1 | grep -qE '^[[:space:]]*secs = avd_scan_timeout_secs;[[:space:]]*$' || return 1
-    # From the floor on, exactly those two writes, the floor's first: the
-    # cap's own assignment must be the only write from the cap on.
-    [ "$(strip_c_strings <<<"$TIMEOUT_FLOOR" | count_secs_writes)" -eq 2 ] || return 1
-    [ "$(strip_c_strings <<<"$TIMEOUT_CLAMP" | count_secs_writes)" -eq 1 ] || return 1
-    # Nor may its address be taken: a write through a pointer has no name
-    # to count. "&& secs" is not that; "x & secs" is rejected too, as the
-    # helper has no use for it.
-    ! grep -qE '(^|[^&])&[[:space:](]*\<secs\>' \
-        <<<"$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr '\n' ' ')" || return 1
-    # The floor and cap do not notice a wrong unit (/ 100 for / 1000), so
-    # the calculation has to be there as written, from the guard's return
-    # to the floor with nothing in between.
-    [[ "$(strip_c_strings <<<"$TIMEOUT_FN_BODY" | tr -s '[:space:]' ' ')" == *"$TIMEOUT_CALC"* ]] || return 1
-    # The clamped value is what is returned, by the last statement of the
-    # function and unconditionally: it follows a finished statement or block,
-    # not an "if (...)" or "else".
-    grep -qE '[;}] return (\(int\))?secs; \} ?$' \
-        <<<"$(strip_c_strings <<<"$TIMEOUT_CLAMP" | tr -s '[:space:]' ' ')"
-}
+EOF
+)"
+ACTUAL_TIMEOUT_FN="$(tr -s '[:space:]' ' ' <<<"$TIMEOUT_FN_BODY")"
 if [ "$YARA_TIMEOUT_ARG" = "SCAN_TIMEOUT_SECS" ]; then
     fail "scan_core() passes the compiled-in SCAN_TIMEOUT_SECS to YARA, not the tunable"
 elif [ "$YARA_TIMEOUT_ARG" = "avd_scan_timeout_secs" ]; then
     fail "scan_core() passes the bare tunable to YARA, ignoring the time a worker has left - use scan_yara_timeout_secs()"
 elif [ "$YARA_TIMEOUT_ARG" = "scan_yara_timeout_secs()" ] \
-    && timeout_clamp_ok \
-    && ! grep -qE '\<SCAN_TIMEOUT_SECS\>' <<<"$TIMEOUT_FN_BODY"; then
+    && [ "$ACTUAL_TIMEOUT_FN" != "$EXPECTED_TIMEOUT_FN" ]; then
+    fail "scan_yara_timeout_secs() differs from EXPECTED_TIMEOUT_FN - check that it still returns [1, avd_scan_timeout_secs], then update the text"
+elif [ "$YARA_TIMEOUT_ARG" = "scan_yara_timeout_secs()" ]; then
     pass "scan_core() scans under the tunable budget (via scan_yara_timeout_secs(), clamped to [1, tunable])"
 else
     fail "scan_core() does not bound YARA to [1, avd_scan_timeout_secs] seconds"
