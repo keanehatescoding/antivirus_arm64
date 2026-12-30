@@ -146,6 +146,10 @@ else
         ./scripts/config --enable CONFIG_CRYPTO_SHA256
         ./scripts/config --enable CONFIG_PROC_FS
         ./scripts/config --enable CONFIG_NET
+        ./scripts/config --enable CONFIG_SECURITY
+        ./scripts/config --enable CONFIG_SECURITY_PATH
+        ./scripts/config --enable CONFIG_IO_URING
+        ./scripts/config --enable CONFIG_POSIX_MQUEUE
         ./scripts/config --enable CONFIG_BINFMT_ELF
         ./scripts/config --enable CONFIG_BLK_DEV_INITRD
         ./scripts/config --enable CONFIG_DEVTMPFS

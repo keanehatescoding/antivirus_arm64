@@ -61,18 +61,20 @@ dmesg | tail -20
 sudo rmmod av
 ```
 
-Targets arm64 (aarch64) kernels 6.12+ only (the behavioral hooks resolve
-`__arm64_sys_*` syscall symbols by name — see the wiki's **Kernel Module**
-page for why x86_64 isn't supported). The exec hook needs nothing beyond
-`CONFIG_KPROBES=y`: at load time it binds to `bprm_execve`, the kernel's
-single caller of the binfmt search, and falls back to
+Targets arm64 (aarch64) kernels 6.12+ only (the open hook resolves
+`__arm64_sys_openat` by name — see the wiki's **Kernel Module** page for why
+x86_64 isn't supported), built with `CONFIG_SECURITY_PATH=y`: deletes and
+renames are seen by kprobes on `security_path_unlink`, `security_path_rmdir`
+and `security_path_rename`, and the module refuses to build without them.
+Distro kernels that ship AppArmor or Landlock have it. The exec hook needs
+nothing beyond `CONFIG_KPROBES=y`: at load time it binds to `bprm_execve`,
+the kernel's single caller of the binfmt search, and falls back to
 `security_bprm_check`. Self-delete detection additionally probes
-`security_inode_unlink()`/`security_inode_rename()`; with
-`CONFIG_SECURITY=n` those are inline stubs, so the module still loads and
-every other detection path works, but self-delete detection is off (a
-warning is logged). `make CC=clang LLVM=1` builds against a Clang-built kernel.
-Behavioral thresholds are load-time module params; see the wiki's
-**Behavioral Heuristics** page.
+`security_inode_unlink()`/`security_inode_rename()`; if a kernel does not
+allow that, the module still loads and every other detection path works, but
+self-delete detection is off (a warning is logged). `make CC=clang LLVM=1`
+builds against a Clang-built kernel. Behavioral thresholds are load-time
+module params; see the wiki's **Behavioral Heuristics** page.
 
 ## Running the full stack
 

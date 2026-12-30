@@ -1107,12 +1107,18 @@ static void protected_table_destroy(void) {
  * sensitive_lock is an entirely independent lock - no nesting with
  * behavior_lock or protected_lock is possible, and none of the write-
  * side paths (add/del/proc_write) touch either of those locks either.
+ *
+ * sensitive_lock serializes writers and the /proc listing. The path hooks
+ * in main.c match against the table from kprobe (atomic) context, where a
+ * mutex cannot be taken, so path_is_sensitive() reads it under RCU and
+ * entries are freed with kfree_rcu().
  */
 
 #define SENSITIVE_PATH_LEN PATH_MAX
 
 struct av_sensitive_entry {
   struct hlist_node node;
+  struct rcu_head rcu;
   int kind;
   char path[SENSITIVE_PATH_LEN];
 };
@@ -1155,7 +1161,7 @@ int av_behavior_sensitive_add(const char *path, int kind) {
       return -EEXIST;
     }
   }
-  hash_add(sensitive_table, &e->node, sensitive_key(e->path));
+  hash_add_rcu(sensitive_table, &e->node, sensitive_key(e->path));
   mutex_unlock(&sensitive_lock);
 
   return 0;
@@ -1169,8 +1175,8 @@ int av_behavior_sensitive_del(const char *path) {
   mutex_lock(&sensitive_lock);
   hash_for_each_possible(sensitive_table, e, node, sensitive_key(path)) {
     if (!strcmp(e->path, path)) {
-      hash_del(&e->node);
-      kfree(e);
+      hash_del_rcu(&e->node);
+      kfree_rcu(e, rcu);
       ret = 0;
       break;
     }
@@ -1416,8 +1422,8 @@ static void sensitive_table_destroy(void) {
 
   mutex_lock(&sensitive_lock);
   hash_for_each_safe(sensitive_table, bkt, tmp, e, node) {
-    hash_del(&e->node);
-    kfree(e);
+    hash_del_rcu(&e->node);
+    kfree_rcu(e, rcu);
   }
   mutex_unlock(&sensitive_lock);
 }
@@ -1743,8 +1749,8 @@ static bool path_is_sensitive(const char *path) {
    * ~15 seeded defaults plus whatever the operator adds, so even
    * a nontrivial deployment fits well inside the sub-microsecond
    * budget every caller here already sits in. */
-  mutex_lock(&sensitive_lock);
-  hash_for_each(sensitive_table, bkt, e, node) {
+  rcu_read_lock();
+  hash_for_each_rcu(sensitive_table, bkt, e, node) {
     if (e->kind == AV_SENSITIVE_KIND_PREFIX) {
       size_t len = strlen(e->path);
       if (!strncmp(path, e->path, len)) {
@@ -1759,8 +1765,12 @@ static bool path_is_sensitive(const char *path) {
       }
     }
   }
-  mutex_unlock(&sensitive_lock);
+  rcu_read_unlock();
   return sensitive;
+}
+
+bool av_behavior_removal_is_flagged(const char *path) {
+  return !path_is_pseudo_fs(path) && path_is_sensitive(path);
 }
 
 static const char *path_basename(const char *path) {
@@ -2455,8 +2465,11 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid) {
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside,
+                              struct pid *target_pid) {
   struct av_behavior_entry *e;
+  const char *logged = newpath;
   bool sensitive;
   bool rapid = false;
 
@@ -2471,6 +2484,16 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * happened to match /dev/ - the two paths are independent, and a
    * pseudo-fs match on one end says nothing about the other end. */
   sensitive = path_is_sensitive(oldpath) || path_is_sensitive(newpath);
+
+  /* The names seen from outside a chroot count for this check only. The
+   * exclusions below must not see them: a chroot under a "/.cache/"
+   * directory would exempt every rename made inside it. */
+  if (!sensitive && ((old_outside && path_is_sensitive(old_outside)) ||
+                     (new_outside && path_is_sensitive(new_outside)))) {
+    sensitive = true;
+    if (new_outside)
+      logged = new_outside;
+  }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
    * heuristic - same reasoning as av_behavior_check_openat. Checked on
@@ -2503,7 +2526,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
   }
 
   if (sensitive)
-    kill_with_reason(target_pid, newpath, "rename involving sensitive path");
+    kill_with_reason(target_pid, logged, "rename involving sensitive path");
   else if (rapid)
     kill_with_reason(
         target_pid, newpath,
