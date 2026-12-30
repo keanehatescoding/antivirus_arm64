@@ -202,8 +202,9 @@ void av_behavior_protect_proc_exit(void);
  *     containing a directory literally named the same. Kills.
  *   - AV_SENSITIVE_KIND_FILE: a file or directory at a fixed place, like
  *     "/etc/passwd". Kills there; the same name under another directory
- *     (/tmp/build/etc/passwd) is only logged. Matches whole path
- *     components, so "/etc/passwd.bak" is neither.
+ *     (/tmp/build/etc/passwd) is only logged, unless the path could not
+ *     be resolved, as it may then be the real one. Matches whole path
+ *     components, so "/etc/passwd.bak" is neither. Must not end in '/'.
  *   - AV_SENSITIVE_KIND_LOG_PREFIX: matches like _PREFIX, only logs.
  *
  * `path` is an absolute path (must start with '/'), size-capped at

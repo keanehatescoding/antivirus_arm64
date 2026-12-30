@@ -1616,6 +1616,12 @@ static int do_sensitive(int argc, char **argv)
             fprintf(stderr, "avctl: sensitive add requires an absolute path\n");
             return 1;
         }
+        if (!strcasecmp(argv[3], "file") &&
+            argv[4][strlen(argv[4]) - 1] == '/') {
+            fprintf(stderr, "avctl: a \"file\" path must not end in '/' "
+                    "(for a directory, drop it or use prefix)\n");
+            return 1;
+        }
         /* Same rationale as do_protect() add: check_field_len() (not
          * a bare length check) so that an oversized path or one
          * containing an embedded newline is rejected up front rather

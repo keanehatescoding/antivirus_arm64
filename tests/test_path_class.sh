@@ -22,6 +22,7 @@ awk '
   /^static const char \*sensitive_kind_name\(/ {p=1}
   /^static int sensitive_kind_parse\(/ {p=1}
   /^static bool path_has_bounded_substring\(/ {p=1}
+  /^static bool path_is_unresolved\(/ {p=1}
   /^static enum av_path_class sensitive_entry_class\(/ {p=1}
   p {print}
   p && /^}/ {p=0; print ""}
@@ -31,7 +32,7 @@ awk '
   awk '/^enum av_path_class \{/{p=1} p{print} p&&/^}/{exit}' \
     "$ROOT/av/behavior.h"
 } >"$WORK/def.inc"
-if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 7 ] ||
+if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 8 ] ||
   ! grep -q '^enum av_path_class' "$WORK/def.inc"; then
   echo "FAIL: could not extract the path matcher from $SRC"
   exit 1
@@ -89,6 +90,11 @@ static const struct {
     {"/etc/ssh/ssh_host_ed25519_key", AV_PATH_LOG},
     {"/tmp/mkinitcpio.u6OkG0/root/etc/passwd", AV_PATH_LOG},
     {"/tmp/mkinitcpio.u6OkG0/root/etc/shadow", AV_PATH_LOG},
+    /* not resolved, so possibly the real file (main.c) */
+    {"/d/d/../../etc/passwd", AV_PATH_KILL},
+    {"img/etc/shadow", AV_PATH_KILL},
+    {"/d/d/../../etc/passwd.bak", AV_PATH_NORMAL},
+    {"/tmp/a..b/etc/passwd", AV_PATH_LOG},
     /* neither */
     {"/etc/passwd.bak", AV_PATH_NORMAL},
     {"/etc/shadow.new", AV_PATH_NORMAL},

@@ -724,6 +724,19 @@ struct sensitive_op {
   const char *path, *newpath;
 };
 
+/* Writes one command to the sensitive list. Returns 0 or the errno. */
+static int sensitive_cmd(const char *cmd) {
+  int fd = open("/proc/kernel_av_sensitive", O_WRONLY);
+  int err = 0;
+
+  if (fd < 0)
+    die("open /proc/kernel_av_sensitive");
+  if (write(fd, cmd, strlen(cmd)) < 0)
+    err = errno;
+  close(fd);
+  return err;
+}
+
 static int run_sensitive_ops(const struct sensitive_op ops[3], pid_t *child) {
   int exit_code, term_sig, i, fd;
   pid_t pid = fork();
@@ -1858,6 +1871,7 @@ int main(int argc, char *const argv[]) {
    * record those and let the process live, and still kill for the real
    * account files. */
   {
+    static char deep[1024];
     static const struct {
       const char *name;
       struct sensitive_op ops[3];
@@ -1900,12 +1914,37 @@ int main(int argc, char *const argv[]) {
           {'r', "/etc/shadow.tmp", "/etc/shadow"}},
          1,
          {"path=\"/etc/shadow\" reason=\"rename involving"}},
+        {"write to /etc/passwd by a very deep path",
+         {{'o', deep, NULL}},
+         1,
+         {NULL}},
         {"deletion of /etc/shadow",
          {{'u', "/etc/shadow", NULL}},
          1,
          {"path=\"/etc/shadow\" reason=\"deletion of"}},
     };
     size_t i, j;
+    int k;
+
+    /* A path too deep for av.ko to normalize, back up to the real file. */
+    strcpy(deep, "/tmp");
+    for (k = 0; k < 128; k++) {
+      strcat(deep, "/d");
+      if (mkdir(deep, 0755) != 0)
+        die("mkdir deep path");
+    }
+    for (k = 0; k < 129; k++)
+      strcat(deep, "/..");
+    strcat(deep, "/etc/passwd");
+
+    /* A "file" entry ending in '/' is refused. */
+    if (sensitive_cmd("add file /srv/keys/\n") != EINVAL ||
+        sensitive_cmd("add file /srv/keys\n") != 0 ||
+        sensitive_cmd("del /srv/keys\n") != 0) {
+      outmsg("QEMU_TEST: FAIL: sensitive \"file\" entries\n");
+      poweroff_now();
+      return 1;
+    }
 
     mkdir("/boot", 0755);
     mkdir("/etc", 0755);

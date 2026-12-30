@@ -1159,6 +1159,9 @@ int av_behavior_sensitive_add(const char *path, int kind) {
     return -EINVAL;
   if (path[0] != '/' || strlen(path) >= SENSITIVE_PATH_LEN)
     return -EINVAL;
+  /* "/srv/keys/" would only log for the files in it, not kill. */
+  if (kind == AV_SENSITIVE_KIND_FILE && path[strlen(path) - 1] == '/')
+    return -EINVAL;
 
   e = kmalloc(sizeof(*e), GFP_KERNEL);
   if (!e)
@@ -1755,6 +1758,13 @@ static bool path_has_bounded_substring(const char *path, const char *needle) {
   return false;
 }
 
+/* Whether `path` is still as the caller spelled it: relative because its
+ * directory could not be resolved, or too deep for normalize_abs_path() to
+ * collapse its ".." components (main.c). It can then name any file. */
+static bool path_is_unresolved(const char *path) {
+  return path[0] != '/' || strstr(path, "/../") != NULL;
+}
+
 /* What one table entry makes of `path`. */
 static enum av_path_class sensitive_entry_class(const char *path,
                                                 const char *needle, int kind) {
@@ -1769,8 +1779,10 @@ static enum av_path_class sensitive_entry_class(const char *path,
   case AV_SENSITIVE_KIND_FILE:
     if (at_start && (path[len] == '\0' || path[len] == '/'))
       return AV_PATH_KILL;
-    return path_has_bounded_substring(path, needle) ? AV_PATH_LOG
-                                                    : AV_PATH_NORMAL;
+    if (!path_has_bounded_substring(path, needle))
+      return AV_PATH_NORMAL;
+    /* May be the real file rather than a copy: do not let it off. */
+    return path_is_unresolved(path) ? AV_PATH_KILL : AV_PATH_LOG;
   default: /* AV_SENSITIVE_KIND_SUBSTRING */
     return path_has_bounded_substring(path, needle) ? AV_PATH_KILL
                                                     : AV_PATH_NORMAL;
