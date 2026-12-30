@@ -111,13 +111,13 @@ cover.
 tests/run_all.sh
 ```
 
-Runs eighteen suites in a fixed order: the thirteen that need neither root
-nor a loaded module first (including the Python 3 avd_client,
-procfs_client, av_gui, incremental-build, and quarantine-unlink regressions,
-the wire-escape round-trips, the #63/#64 hardening greps, and the fuzz
-corpus replay),
-then the exec gate, then the ones that insmod `av.ko`.
-On a non-aarch64 host the module-dependent ones skip loudly and
+Runs twenty-one suites in a fixed order: the sixteen that need no loaded
+module first (including the Python 3 avd_client, procfs_client, av_gui,
+incremental-build, and quarantine-unlink regressions, the wire-escape
+round-trips, the #63/#64 hardening greps, the #102 scan-worker hardening
+checks, and the fuzz corpus replay), then the exec gate, then the four
+that insmod `av.ko`. On a non-aarch64 host the module-dependent ones skip
+loudly and
 `test_detection.sh` cross-compiles and QEMU-boot-tests instead. Two scripts
 are deliberately **not** in `run_all.sh` (`test_avctl_timeouts.sh` and
 `benchmark.sh`); the wiki's **Testing** page says why, covers what each

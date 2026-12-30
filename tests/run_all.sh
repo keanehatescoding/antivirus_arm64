@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# tests/run_all.sh - builds everything and runs all nineteen suites below.
+# tests/run_all.sh - builds everything and runs all twenty-one suites below.
 # Used by .githooks/pre-push, and safe to run manually any time:
 #   tests/run_all.sh
 #
