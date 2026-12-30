@@ -715,6 +715,57 @@ static int run_self_delete_case(const char *exec_path, const char *mode,
   return *term_sig == SIGKILL;
 }
 
+/* Runs up to three file operations in a child and returns whether av.ko
+ * killed it. The kill is asynchronous, so the child lingers after the last
+ * operation. It has to be a child: av.ko never kills pid 1. Pathnames are
+ * touched first because the syscall probes cannot fault in a page. */
+struct sensitive_op {
+  char what; /* 'o' create for writing, 'r' rename, 'u' unlink, 0 end */
+  const char *path, *newpath;
+};
+
+static int run_sensitive_ops(const struct sensitive_op ops[3], pid_t *child) {
+  int exit_code, term_sig, i, fd;
+  pid_t pid = fork();
+
+  if (pid < 0)
+    die("fork(sensitive ops)");
+  if (pid == 0) {
+    for (i = 0; i < 3 && ops[i].what; i++) {
+      volatile char touch = ops[i].path[0];
+
+      if (ops[i].newpath)
+        touch = ops[i].newpath[0];
+      (void)touch;
+      if (ops[i].what == 'o') {
+        fd = open(ops[i].path, O_WRONLY | O_CREAT, 0600);
+        if (fd < 0)
+          _exit(10 + i);
+        close(fd);
+      } else if (ops[i].what == 'r') {
+        if (rename(ops[i].path, ops[i].newpath) != 0)
+          _exit(10 + i);
+      } else if (unlink(ops[i].path) != 0) {
+        _exit(10 + i);
+      }
+    }
+    usleep(2000000);
+    _exit(43);
+  }
+  *child = pid;
+  if (!wait_for_exit(pid, 15000, &exit_code, &term_sig))
+    die("sensitive ops child hung");
+  if (term_sig == SIGKILL)
+    return 1;
+  if (exit_code != 43) {
+    outmsg("QEMU_TEST: FAIL: sensitive ops child exited %d (10 + the index of "
+           "the operation that failed)\n",
+           exit_code);
+    poweroff_now();
+  }
+  return 0;
+}
+
 /* Whether dmesg has av.ko's behavioral kill line for `pid` with
  * `reason` ("self-deleting binary" or "self-overwriting binary"). By
  * pid, not path: the logged name is the exec-time d_path() when the
@@ -1799,6 +1850,102 @@ int main(int argc, char *const argv[]) {
   }
   /* Fixed marker for qemu-boot-test.yml - see the cold-pathname one. */
   outmsg("QEMU_TEST: self-delete correlation check passed\n");
+
+  /* ---- Sensitive paths that are logged, not killed ----
+   *
+   * Package updates write, rename and delete under /boot and /etc/ssh, and
+   * image builders write their own copies of the account files. av.ko must
+   * record those and let the process live, and still kill for the real
+   * account files. */
+  {
+    static const struct {
+      const char *name;
+      struct sensitive_op ops[3];
+      int want_kill;
+      const char *want_log[3];
+    } cases[] = {
+        {"/boot",
+         {{'o', "/boot/new.img", NULL},
+          {'r', "/boot/new.img", "/boot/vmlinuz"},
+          {'u', "/boot/vmlinuz", NULL}},
+         0,
+         {"path=\"/boot/new.img\" reason=\"write-intent open of",
+          "path=\"/boot/vmlinuz\" oldpath=\"/boot/new.img\" "
+          "reason=\"rename involving",
+          "path=\"/boot/vmlinuz\" reason=\"deletion of"}},
+        {"/etc/ssh",
+         {{'o', "/etc/ssh/sshd_config.new", NULL},
+          {'r', "/etc/ssh/sshd_config.new", "/etc/ssh/sshd_config"},
+          {'u', "/etc/ssh/sshd_config", NULL}},
+         0,
+         {"path=\"/etc/ssh/sshd_config.new\" reason=\"write-intent open of",
+          "path=\"/etc/ssh/sshd_config\" "
+          "oldpath=\"/etc/ssh/sshd_config.new\" reason=\"rename involving",
+          "path=\"/etc/ssh/sshd_config\" reason=\"deletion of"}},
+        {"image copy of /etc/passwd",
+         {{'o', "/tmp/img/etc/passwd", NULL},
+          {'r', "/tmp/img/etc/passwd", "/tmp/img/etc/shadow"},
+          {'u', "/tmp/img/etc/shadow", NULL}},
+         0,
+         {"path=\"/tmp/img/etc/passwd\" reason=\"write-intent open of",
+          "path=\"/tmp/img/etc/shadow\" oldpath=\"/tmp/img/etc/passwd\" "
+          "reason=\"rename involving",
+          "path=\"/tmp/img/etc/shadow\" reason=\"deletion of"}},
+        {"write to /etc/passwd",
+         {{'o', "/etc/passwd", NULL}},
+         1,
+         {"path=\"/etc/passwd\" reason=\"write-intent open of"}},
+        {"rename over /etc/shadow",
+         {{'o', "/etc/shadow.tmp", NULL},
+          {'r', "/etc/shadow.tmp", "/etc/shadow"}},
+         1,
+         {"path=\"/etc/shadow\" reason=\"rename involving"}},
+        {"deletion of /etc/shadow",
+         {{'u', "/etc/shadow", NULL}},
+         1,
+         {"path=\"/etc/shadow\" reason=\"deletion of"}},
+    };
+    size_t i, j;
+
+    mkdir("/boot", 0755);
+    mkdir("/etc", 0755);
+    mkdir("/etc/ssh", 0755);
+    mkdir("/tmp/img", 0755);
+    mkdir("/tmp/img/etc", 0755);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      pid_t child;
+      int killed, bad;
+
+      /* Remade each time by PID 1, which av.ko never kills. Without it the
+       * deletion fails, and the child can exit before the kill lands. */
+      write_file("/etc/shadow", "x");
+      killed = run_sensitive_ops(cases[i].ops, &child);
+      bad = killed != cases[i].want_kill;
+
+      outmsg("QEMU_TEST: sensitive path case \"%s\": %s\n", cases[i].name,
+             killed ? "killed" : "survived");
+      for (j = 0; j < 3 && cases[i].want_log[j]; j++) {
+        char needle[256];
+
+        snprintf(needle, sizeof(needle),
+                 "action=%s type=behavioral %s sensitive path\" pid=%d\n",
+                 cases[i].want_kill ? "kill" : "log", cases[i].want_log[j],
+                 (int)child);
+        if (!strstr(read_kernel_log(), needle)) {
+          outmsg("QEMU_TEST: FAIL: no log line %s", needle);
+          bad = 1;
+        }
+      }
+      if (bad) {
+        outmsg("QEMU_TEST: FAIL: sensitive path case \"%s\"\n",
+               cases[i].name);
+        outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+        poweroff_now();
+        return 1;
+      }
+    }
+    outmsg("QEMU_TEST: sensitive path log-only check passed\n");
+  }
 
   /* ---- Regression case: exec-time TOCTOU (issue #45, the second half
    * of #2) ----

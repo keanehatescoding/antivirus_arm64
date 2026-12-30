@@ -626,7 +626,7 @@ static void resolve_absolute_path(const char *path, const struct path *base,
      * resolved dentry instead - see struct av_exec_ident in
      * behavior.c.)
      *
-     * Known, accepted tradeoff: path_is_sensitive() in behavior.c
+     * Known, accepted tradeoff: classify_path() in behavior.c
      * also runs against this output, and its "/boot/" prefix check
      * (and, in practice, its "/etc/passwd"-shaped substring checks
      * too, whenever the sensitive directory context lived in `dirpath`

@@ -13,7 +13,8 @@
  *   avctl protect add <absolute-path>
  *   avctl protect del <absolute-path>
  *   avctl protect list
- *   avctl sensitive add <substring|prefix> <absolute-path>
+ *   avctl sensitive add <substring|prefix|file|log-prefix>
+ *                       <absolute-path>
  *   avctl sensitive del <absolute-path>
  *   avctl sensitive list
  *   avctl policy get
@@ -186,7 +187,7 @@ static void usage(const char *prog)
         "  %s protect add <absolute-path>\n"
         "  %s protect del <absolute-path>\n"
         "  %s protect list\n"
-        "  %s sensitive add <substring|prefix> <absolute-path>\n"
+        "  %s sensitive add <substring|prefix|file|log-prefix> <absolute-path>\n"
         "  %s sensitive del <absolute-path>\n"
         "  %s sensitive list\n"
         "  %s policy get\n"
@@ -1283,7 +1284,7 @@ static int open_load_file(const char *path)
 static int do_load(const char *path)
 {
     /* Sized to the longest line do_save() can emit, which is
-     * `sensitive add substring <path>\n` - 24 bytes of prefix plus a
+     * `sensitive add log-prefix <path>\n` - 25 bytes of prefix plus a
      * PATH_MAX-1 path and the newline (closes #85). The shorter
      * `sig `/`trust `/`protect `/`policy ` prefixes all fit the same
      * buffer with room to spare, and this matches SENSITIVE_WRITE_MAXLEN
@@ -1574,8 +1575,8 @@ static int do_protect(int argc, char **argv)
     return 0;
 }
 
-/* Same shape as do_protect() above, plus the substring/prefix kind
- * token for `add` (see the AV_SENSITIVE_KIND_* comment in behavior.h
+/* Same shape as do_protect() above, plus the kind token
+ * for `add` (see the AV_SENSITIVE_KIND_* comment in behavior.h
  * and sensitive_proc_write() in behavior.c). `del` doesn't need the
  * kind - a path uniquely identifies an entry across kinds, refused
  * as a duplicate at add time. */
@@ -1602,10 +1603,13 @@ static int do_sensitive(int argc, char **argv)
          * of a bare `write: Invalid argument`. Case-insensitive to
          * match the kernel side's own strcasecmp() acceptance. */
         if (strcasecmp(argv[3], "substring") &&
-            strcasecmp(argv[3], "prefix")) {
+            strcasecmp(argv[3], "prefix") &&
+            strcasecmp(argv[3], "file") &&
+            strcasecmp(argv[3], "log-prefix")) {
             fprintf(stderr,
                     "avctl: unknown sensitive kind \"%s\" "
-                    "(expected substring or prefix)\n", argv[3]);
+                    "(expected substring, prefix, file or log-prefix)\n",
+                    argv[3]);
             return 1;
         }
         if (argv[4][0] != '/') {
