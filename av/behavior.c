@@ -803,6 +803,28 @@ int av_behavior_protect_del(const char *path) {
   return ret;
 }
 
+/* The address space of the process `task` belongs to. A group leader that
+ * has exited keeps its task_struct (and is what a tgid pid names) while
+ * other threads run, but has no mm of its own any more. The mm is shared,
+ * so any live thread's is the process's. Looking only at the leader would
+ * read "no mm" as "not protected". Caller drops it with mmput(); NULL when
+ * the whole group is past exit_mm(). */
+static struct mm_struct *av_group_get_mm(struct task_struct *task) {
+  struct mm_struct *mm = get_task_mm(task);
+  struct task_struct *t;
+
+  if (mm)
+    return mm;
+  rcu_read_lock();
+  for_each_thread(task, t) {
+    mm = get_task_mm(t);
+    if (mm)
+      break;
+  }
+  rcu_read_unlock();
+  return mm;
+}
+
 /* Resolves target_pid's own exe path (task->mm->exe_file, i.e. what
  * ACTUALLY exec'd - not any path string a caller might be passing
  * around for logging) and checks it against the protected list.
@@ -838,7 +860,7 @@ bool av_behavior_target_is_protected(struct pid *target_pid, char *path_out,
   if (!task)
     return false;
 
-  mm = get_task_mm(task);
+  mm = av_group_get_mm(task);
   put_task_struct(task);
   if (!mm)
     return false;
@@ -1807,9 +1829,10 @@ static bool is_extension_append_rename(const char *old_path,
   return new_base[old_len] == '.';
 }
 
-/* Shared kill-and-log helper - same pid_task/rcu_read_lock/send_sig
- * pattern used in main.c's execve path, duplicated here rather than
- * shared across modules to keep behavior.c self-contained.
+/* Shared kill-and-log helper - like main.c's av_kill(), duplicated here
+ * rather than shared across modules to keep behavior.c self-contained.
+ * Unlike av_kill() it signals the whole thread group, so a tgid target
+ * works even when its leader has exited.
  *
  * SAFETY NET: never target PID 1, full stop, regardless of what
  * triggered detection. Killing init can panic the kernel outright.
@@ -1825,7 +1848,6 @@ static bool is_extension_append_rename(const char *old_path,
  * av_kill - see its comment for why. */
 static void kill_with_reason(struct pid *target_pid, const char *path,
                              const char *reason) {
-  struct task_struct *task;
   char *protected_path;
   char *esc_path;
   char esc_reason[512];
@@ -1875,15 +1897,17 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
   }
   kfree(protected_path);
 
-  rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
+  /* kill_pid(), not send_sig(): send_sig() is directed at one thread, and
+   * to a group leader that has already exited (a zombie, still the task a
+   * tgid pid names while other threads run) it does not start a group exit,
+   * so the rest of the process would carry on. kill_pid() picks a live
+   * thread. priv=1: this is the module acting, not a signal from user
+   * space. Logged after the call: -ESRCH means the target is gone, which
+   * is not a kill. */
+  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH)
     pr_alert("kernel-av: event=detected action=kill type=behavioral "
              "path=\"%s\" reason=\"%s\" pid=%d\n",
              log_path, esc_reason, pid_nr(target_pid));
-    send_sig(SIGKILL, task, 0);
-  }
-  rcu_read_unlock();
   kfree(esc_path);
 }
 

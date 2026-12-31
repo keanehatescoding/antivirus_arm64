@@ -46,6 +46,7 @@
 #include <linux/reboot.h>
 #include <mqueue.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -789,7 +790,9 @@ static void move_sd_z_image(void) {
  * case forks a child that makes one call; the exec machinery is not
  * involved. */
 
-enum route { R_SYSCALL, R_IO_URING };
+/* R_DEAD_LEADER: a plain call, made by a second thread once the thread group
+ * leader has exited and is a zombie. */
+enum route { R_SYSCALL, R_IO_URING, R_DEAD_LEADER };
 enum path_op { OP_UNLINK, OP_RMDIR, OP_RENAME };
 
 static long neg_errno(long ret) { return ret < 0 ? -errno : ret; }
@@ -875,6 +878,45 @@ static long do_route(const struct route_case *c) {
                            c->op == OP_RMDIR ? AT_REMOVEDIR : 0));
 }
 
+/* Blocks until av.ko's asynchronous kill arrives. No timeout here: the
+ * parent's wait_for_exit() has the only deadline, however slow the guest. */
+static void __attribute__((noreturn)) await_kill(void) {
+  for (;;)
+    pause();
+}
+
+/* The child's side of a case. Does not return. */
+static void __attribute__((noreturn)) run_route_case(
+    const struct route_case *c) {
+  if (do_route(c) != c->want)
+    _exit(45);
+  if (c->kill)
+    await_kill();
+  usleep(1500 * 1000); /* long enough for a wrong kill to land */
+  _exit(43);
+}
+
+static void *dead_leader_thread(void *arg) {
+  char path[64], buf[256];
+  int i;
+
+  snprintf(path, sizeof(path), "/proc/self/task/%d/stat", (int)getpid());
+  for (i = 0; i < 1000; i++) {
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+    const char *p;
+
+    if (fd >= 0)
+      close(fd);
+    buf[n > 0 ? n : 0] = '\0';
+    p = strrchr(buf, ')'); /* "pid (comm) state ..." */
+    if (p && p[1] == ' ' && p[2] == 'Z')
+      run_route_case(arg);
+    usleep(10 * 1000);
+  }
+  _exit(44);
+}
+
 /* Starts one case and returns the child's pid. The fixtures are remade each
  * time, by PID 1, which av.ko never kills. */
 static pid_t start_route_case(const struct route_case *c) {
@@ -897,10 +939,13 @@ static pid_t start_route_case(const struct route_case *c) {
   if (pid < 0)
     die("fork(route case)");
   if (pid == 0) {
-    if (do_route(c) != c->want)
-      _exit(45);
-    usleep(1500 * 1000); /* let the asynchronous kill land */
-    _exit(43);
+    pthread_t t;
+
+    if (c->route != R_DEAD_LEADER)
+      run_route_case(c);
+    if (pthread_create(&t, NULL, dead_leader_thread, (void *)c) != 0)
+      _exit(44);
+    syscall(SYS_exit, 0); /* this thread only; _exit() is exit_group() */
   }
   return pid;
 }
@@ -932,6 +977,30 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
     return 1;
   }
   return 0;
+}
+
+/* A protected program must stay exempt when its leader has exited: the leader
+ * has no mm any more, so the lookup has to use another thread's. The child
+ * runs /init, so that is what gets protected here. */
+static int check_protected_dead_leader(void) {
+  static const struct route_case c = {
+      "control: protected program, leader exited", R_DEAD_LEADER, OP_UNLINK,
+      "/tmp/rt/.ssh/key", 0, 0, 0, 0, 0};
+  char needle[96];
+  int failed;
+  pid_t pid;
+
+  write_file("/proc/kernel_av_protected", "add /init\n");
+  pid = start_route_case(&c);
+  failed = finish_route_case(&c, pid);
+  write_file("/proc/kernel_av_protected", "del /init\n");
+  snprintf(needle, sizeof(needle), "pid=%d protected_exe=\"/init\"", (int)pid);
+  if (!strstr(read_kernel_log(), needle)) {
+    outmsg("QEMU_TEST: FAIL: no suppressed kill logged for the protected "
+           "program whose leader exited\n");
+    failed = 1;
+  }
+  return failed;
 }
 
 /* mq_unlink() reaches security_inode_unlink() without security_path_unlink().
@@ -989,8 +1058,7 @@ static int check_chroot_rename_burst(void) {
       if (rename(from, to) != 0)
         _exit(45);
     }
-    usleep(1500 * 1000); /* let the asynchronous kill land */
-    _exit(43);
+    await_kill();
   }
   if (!wait_for_exit(pid, 15000, &code, &sig))
     sig = 0; /* timed out: not av.ko's kill */
@@ -998,7 +1066,8 @@ static int check_chroot_rename_burst(void) {
   outmsg("QEMU_TEST: chroot rename burst -> exit=%d sig=%d\n", code, sig);
   if (sig != SIGKILL || !strstr(read_kernel_log(), needle)) {
     outmsg("QEMU_TEST: FAIL: rename burst in a chroot under /.cache/ was not "
-           "killed, or not for the burst (43 = survived)\n");
+           "killed, or not for the burst (44 = setup broke, 45 = a "
+           "rename failed)\n");
     return 1;
   }
   return 0;
@@ -2056,6 +2125,8 @@ int main(int argc, char *const argv[]) {
          "/tmp/rt/.ssh", 0, 1},
         {"rename inside a chroot", R_SYSCALL, OP_RENAME, "/key", "/key2", 0,
          "/tmp/rt/.ssh", 0, 1},
+        {"unlinkat, leader exited", R_DEAD_LEADER, OP_UNLINK, KEY, 0, 0, 0, 0,
+         1},
         /* And what must be left alone. These run side by side, each on a
          * file of its own, since every one of them sits out its full wait. */
         {"control: unlink", R_SYSCALL, OP_UNLINK, "/tmp/rt/plain", 0, 0, 0, 0,
@@ -2090,6 +2161,7 @@ int main(int argc, char *const argv[]) {
       if (!cases[i].kill)
         failed |= finish_route_case(&cases[i], controls[i]);
     }
+    failed |= check_protected_dead_leader();
     failed |= check_chroot_rename_burst();
     if (failed) {
       outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
