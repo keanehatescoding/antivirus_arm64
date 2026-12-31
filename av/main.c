@@ -97,6 +97,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/hashtable.h>
 #include <linux/init.h>
 #include <linux/kdev_t.h>
 #include <linux/kernel.h>
@@ -108,9 +109,11 @@
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/sched/task_stack.h> /* task_pt_regs() needs task_stack_page() */
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h> /* copy_from_user() in the /proc handlers */
 #include <linux/version.h>
@@ -450,7 +453,15 @@ static inline void av_work_release(void) {
 
 struct av_work {
   struct work_struct work;
-  struct pid *target_pid;
+  struct pid *target_pid; /* the exec'ing process (PIDTYPE_TGID), not the
+                           * thread: when a non-leader thread's exec
+                           * commits, de_thread() gives it the leader's
+                           * pid and its own is left attached to nothing,
+                           * so a kill aimed there would hit nobody. */
+  struct task_struct *task; /* the exec'ing thread (counted reference).
+                             * Only to tell whose exec committed, see
+                             * av_exec_superseded(); the kill goes to
+                             * target_pid. */
   pid_t tgid;      /* thread-group (process) ID - see the tgid-vs-pid note
                     * on av_open_work below; captured here so
                     * av_behavior_record_exec() keys behavior state by
@@ -461,6 +472,13 @@ struct av_work {
                     * av_behavior_record_exec()'s comment for why this
                     * is needed to distinguish a genuine pid reuse from
                     * the same process exec'ing again. */
+  u64 exec_id;     /* current->self_exec_id at the hook, i.e. before this
+                    * exec commits (begin_new_exec() adds one). See
+                    * av_exec_superseded(). */
+  bool abandoned;  /* this exec failed: the same thread reached the exec
+                    * hook again without having committed it. Set by
+                    * av_exec_attempt_begin(). */
+  struct hlist_node attempt; /* in av_exec_attempts, while queued */
   struct file *file; /* bprm->file - the file the kernel itself
                       * opened for this exec - pinned with
                       * get_file() in handler_pre_bprm_check() (a
@@ -473,6 +491,86 @@ struct av_work {
                       * whatever the path pointed at by the time the
                       * work item got scheduled. */
 };
+
+/* The av_work items in flight, keyed by exec'ing thread, so that the exec
+ * hook can tell an earlier item of the same thread that its exec failed.
+ *
+ * Nothing reports a failed exec directly, and self_exec_id alone cannot
+ * stand in for that: after a failed exec of X and a successful one of Y it
+ * reads exactly as if X had committed. But a thread runs one exec at a
+ * time, so when it reaches the hook again with self_exec_id unchanged, its
+ * previous exec is over and did not commit.
+ *
+ * Raw lock, irqsave: taken from a kprobe pre-handler. */
+#define AV_EXEC_ATTEMPT_BITS 8
+static DEFINE_HASHTABLE(av_exec_attempts, AV_EXEC_ATTEMPT_BITS);
+static DEFINE_RAW_SPINLOCK(av_exec_attempts_lock);
+
+/* Exec hook, for every exec, including one whose own work item is then
+ * dropped. Only the thread's newest item needs a look: any older one was
+ * dealt with when the one after it began. */
+static void av_exec_attempt_begin(void) {
+  struct av_work *it;
+  unsigned long flags;
+
+  raw_spin_lock_irqsave(&av_exec_attempts_lock, flags);
+  /* hash_add() inserts at the head, so the first match is the newest. */
+  hash_for_each_possible(av_exec_attempts, it, attempt,
+                         (unsigned long)current) {
+    /* cppcheck-suppress uninitvar
+     * False positive: cppcheck cannot trace hash_for_each_possible()
+     * without the kernel headers. */
+    if (it->task != current)
+      continue;
+    if (it->exec_id == READ_ONCE(current->self_exec_id))
+      WRITE_ONCE(it->abandoned, true);
+    break;
+  }
+  raw_spin_unlock_irqrestore(&av_exec_attempts_lock, flags);
+  /* Publish `abandoned` before this exec can advance self_exec_id. Pairs
+   * with the smp_rmb() in av_exec_superseded(). */
+  smp_wmb();
+}
+
+static void av_exec_attempt_add(struct av_work *aw) {
+  unsigned long flags;
+
+  raw_spin_lock_irqsave(&av_exec_attempts_lock, flags);
+  hash_add(av_exec_attempts, &aw->attempt, (unsigned long)aw->task);
+  raw_spin_unlock_irqrestore(&av_exec_attempts_lock, flags);
+}
+
+static void av_exec_attempt_del(struct av_work *aw) {
+  unsigned long flags;
+
+  raw_spin_lock_irqsave(&av_exec_attempts_lock, flags);
+  hash_del(&aw->attempt);
+  raw_spin_unlock_irqrestore(&av_exec_attempts_lock, flags);
+}
+
+/* Whether the process, whose leader is `leader`, now runs an image that some
+ * exec other than aw's put there. A script exec commits once (for its
+ * interpreter), so it does not count as two. An exec that failed and was not
+ * followed by a successful one is not superseded: the process still runs the
+ * image that tried it. Caller holds rcu_read_lock(). */
+static bool av_exec_superseded(const struct av_work *aw,
+                               const struct task_struct *leader) {
+  /* The same in every thread of a process: cloned with the thread, and an
+   * exec leaves only one. */
+  u64 now = READ_ONCE(leader->self_exec_id);
+
+  if (now == aw->exec_id)
+    return false;
+  if (now != aw->exec_id + 1)
+    return true;
+  /* One commit since the hook. The thread that made it is the leader now,
+   * so another thread there means another thread's exec. */
+  if (leader != aw->task)
+    return true;
+  /* This thread's, then: aw's own exec, unless that one failed. */
+  smp_rmb(); /* pairs with av_exec_attempt_begin() */
+  return READ_ONCE(aw->abandoned);
+}
 
 struct algo_ctx {
   bool active;
@@ -926,6 +1024,23 @@ static const struct proc_ops daemon_policy_proc_ops = {
 
 static struct proc_dir_entry *daemon_policy_proc_entry;
 
+/* The event=detected line of av_kill(). `ident` may be NULL: the line then
+ * leaves out the dev/ino/size fields. */
+static void av_log_kill(struct pid *pid, const char *log_path,
+                        const char *type, const char *esc_reason,
+                        const struct av_file_identity *ident) {
+  if (ident) {
+    pr_alert("kernel-av: event=detected action=kill type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld\n",
+             type, log_path, esc_reason, pid_nr(pid), MAJOR(ident->dev),
+             MINOR(ident->dev), ident->ino, (long long)ident->size);
+  } else {
+    pr_alert("kernel-av: event=detected action=kill type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d\n",
+             type, log_path, esc_reason, pid_nr(pid));
+  }
+}
+
 /* Shared kill-and-log helper, mirroring behavior.c's kill_with_reason -
  * see its comment for why the PID-1 guard is unconditional and
  * non-negotiable regardless of what triggered detection.
@@ -933,11 +1048,20 @@ static struct proc_dir_entry *daemon_policy_proc_entry;
  * v1.0.0-merge: structured key=value log format (event=... type=...
  * etc.) instead of free-form sentences, so dmesg output is grep/awk-
  * parseable for any future log aggregation. Kept on one line per
- * event deliberately. */
-static void av_kill(struct pid *target_pid, const char *path, const char *type,
-                    const char *reason, const struct av_file_identity *ident) {
-  struct task_struct *task;
-  char *protected_path;
+ * event deliberately.
+ *
+ * `unverified` marks a fail-closed kill: no verdict was reached about aw's
+ * file, and the policy is to kill the image that ran it. If the process has
+ * exec'd something else since, the image it runs now is not the one under
+ * review, so it is left alone (av_exec_superseded()). Convictions pass false
+ * and still kill: a convicted file did run, and exec'ing something harmless
+ * straight after must not be a way out. */
+static void av_kill(struct av_work *aw, const char *path, const char *type,
+                    const char *reason, const struct av_file_identity *ident,
+                    bool unverified) {
+  struct pid *pid = aw->target_pid;
+  const struct task_struct *leader;
+  char *protected_path = NULL;
   char *esc_path;
   char esc_reason[512];
   const char *log_path;
@@ -954,12 +1078,11 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
                       : "<path-escape-oom>";
   av_escape_log_str(reason, esc_reason, sizeof(esc_reason));
 
-  if (pid_nr(target_pid) == 1) {
+  if (pid_nr(pid) == 1) {
     pr_alert("kernel-av: event=suppressed action=none type=%s "
              "path=\"%s\" reason=\"%s\" pid=1\n",
              type, log_path, esc_reason);
-    kfree(esc_path);
-    return;
+    goto out;
   }
 
   /* PATH_MAX (4096) is far too large for the kernel stack - heap-
@@ -973,54 +1096,53 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
   /* See behavior.h's comment on av_behavior_target_is_protected() -
    * an operator-managed allow-list, same suppressed-not-skipped
    * treatment as the PID-1 guard above. */
-  if (av_behavior_target_is_protected(target_pid, protected_path, PATH_MAX)) {
+  if (av_behavior_target_is_protected(pid, protected_path, PATH_MAX)) {
     char *esc_prot = kmalloc(PATH_MAX, GFP_KERNEL);
     const char *log_prot = esc_prot && protected_path
         ? av_escape_log_str(protected_path, esc_prot, PATH_MAX)
         : (protected_path ? "<path-escape-oom>" : "?");
     pr_alert("kernel-av: event=suppressed action=none type=%s "
              "path=\"%s\" reason=\"%s\" pid=%d protected_exe=\"%s\"\n",
-             type, log_path, esc_reason, pid_nr(target_pid), log_prot);
+             type, log_path, esc_reason, pid_nr(pid), log_prot);
     kfree(esc_prot);
-    kfree(protected_path);
-    kfree(esc_path);
-    return;
+    goto out;
   }
-  kfree(protected_path);
 
   rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
-    /* The only current callers always pass &ident (a local struct,
-     * never NULL) - but av_kill() takes a pointer and this is a
-     * module that SIGKILLs things, so a cheap guard against a future
-     * caller passing NULL (or ident becoming optional) is worth it
-     * over a kernel NULL-deref here. Falls back to a log line
-     * without the dev/ino/size identity fields rather than skipping
-     * the kill - inconclusive identity info doesn't mean don't act
-     * on the type/reason that got us to av_kill() in the first
-     * place. */
-    if (ident) {
-      pr_alert(
-          "kernel-av: event=detected action=kill type=%s "
-          "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld\n",
-          type, log_path, esc_reason, pid_nr(target_pid), MAJOR(ident->dev),
-          MINOR(ident->dev), ident->ino, (long long)ident->size);
-    } else {
-      pr_alert("kernel-av: event=detected action=kill type=%s "
-               "path=\"%s\" reason=\"%s\" pid=%d\n",
-               type, log_path, esc_reason, pid_nr(target_pid));
-    }
-    send_sig(SIGKILL, task, 0);
+  leader = pid_task(pid, PIDTYPE_PID);
+  /* kill_pid() signals the process, so it also works when the leader has
+   * exited and other threads live on. */
+  if (!leader) {
+    /* Gone already. */
+  } else if (!unverified) {
+    /* Logged before the signal, so the line is there by the time the
+     * parent sees the process die. */
+    av_log_kill(pid, log_path, type, esc_reason, ident);
+    kill_pid(pid, SIGKILL, 1);
+  } else if (av_exec_superseded(aw, leader)) {
+    pr_alert("kernel-av: event=suppressed action=none type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d superseded=exec\n",
+             type, log_path, esc_reason, pid_nr(pid));
+  } else {
+    /* Signal first, log after: a console write can take milliseconds, and
+     * here that would be time for another exec to commit between the check
+     * and the kill. What remains is the few instructions between the two;
+     * closing that too would take exec_update_lock, which sleeps. */
+    kill_pid(pid, SIGKILL, 1);
+    av_log_kill(pid, log_path, type, esc_reason, ident);
   }
   rcu_read_unlock();
+out:
+  kfree(protected_path);
   kfree(esc_path);
 }
 
 /* Releases everything an av_work holds. */
 static void av_work_free(struct av_work *aw) {
+  av_exec_attempt_del(aw);
   fput(aw->file);
   put_pid(aw->target_pid);
+  put_task_struct(aw->task);
   kfree(aw);
   av_work_release();
 }
@@ -1187,7 +1309,7 @@ static void av_work_fn(struct work_struct *w) {
 
   if (av_sigtable_match(&digest, sig_name, sizeof(sig_name))) {
     snprintf(reason, sizeof(reason), "signature:%s", sig_name);
-    av_kill(aw->target_pid, abs_path, "signature", reason, &ident);
+    av_kill(aw, abs_path, "signature", reason, &ident, false);
     goto out;
   }
 
@@ -1219,7 +1341,7 @@ static void av_work_fn(struct work_struct *w) {
     }
     if (nl_ret == 0 && verdict == AV_VERDICT_MALICIOUS) {
       snprintf(reason, sizeof(reason), "daemon:%s", rule_name);
-      av_kill(aw->target_pid, abs_path, "daemon", reason, &ident);
+      av_kill(aw, abs_path, "daemon", reason, &ident, false);
     } else if (nl_ret == 0 && verdict == AV_VERDICT_UNAVAILABLE) {
       /* No verdict for the inode we hashed. Either avd answered
        * UNAVAILABLE - the path names a different file now
@@ -1230,9 +1352,9 @@ static void av_work_fn(struct work_struct *w) {
        * distinctly at warn because a swap in this window is exactly
        * what an evasion attempt looks like. */
       if (atomic_read(&av_daemon_fail_closed)) {
-        av_kill(aw->target_pid, abs_path, "fail-closed",
+        av_kill(aw, abs_path, "fail-closed",
                 have_sid ? "daemon-unavailable" : "identity-unavailable",
-                &ident);
+                &ident, true);
       } else {
         pr_warn_ratelimited("kernel-av: event=unverified type=daemon "
                             "path=\"%s\" pid=%d sha256=%s dev=%u:%u ino=%lu "
@@ -1271,7 +1393,7 @@ static void av_work_fn(struct work_struct *w) {
        * mode changes what "inconclusive" means, not those existing
        * safety rails. */
       snprintf(reason, sizeof(reason), "no-verdict:err=%d", nl_ret);
-      av_kill(aw->target_pid, abs_path, "fail-closed", reason, &ident);
+      av_kill(aw, abs_path, "fail-closed", reason, &ident, true);
     } else {
       /* -ENOTCONN (no daemon), -ETIMEDOUT, or another error -
        * fail open (the default - see the policy comment above this
@@ -1356,6 +1478,8 @@ static int handler_pre_bprm_check(struct kprobe *p, struct pt_regs *regs) {
    * record of its own, and an exec flood that exhausts the budget must
    * not also blind the self-delete check for that exec. */
   av_behavior_exec_ident_stage(bprm->file);
+  /* Likewise: a dropped exec still settles what became of the last one. */
+  av_exec_attempt_begin();
 
   if (!av_work_admit())
     return 0;
@@ -1371,9 +1495,13 @@ static int handler_pre_bprm_check(struct kprobe *p, struct pt_regs *regs) {
    * d_path()s) alive long after the exec path has dropped its own
    * reference. Released with fput() in av_work_fn(). */
   aw->file = get_file(bprm->file);
-  aw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  aw->target_pid = get_task_pid(current, PIDTYPE_TGID);
+  aw->task = get_task_struct(current);
   aw->tgid = task_tgid_nr(current);
   aw->start_time = current->start_time;
+  aw->exec_id = READ_ONCE(current->self_exec_id);
+  aw->abandoned = false;
+  av_exec_attempt_add(aw);
   INIT_WORK(&aw->work, av_work_fn);
   queue_work(av_wq, &aw->work);
 
@@ -1537,7 +1665,8 @@ static void schedule_selfdel_work(struct dentry *dentry, bool overwrite) {
   sw->cookie = dentry;
   sw->overwrite = overwrite;
   sw->tgid = task_tgid_nr(current);
-  sw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  /* The group: the thread that did it may exit straight after. */
+  sw->target_pid = get_pid(task_tgid(current));
   INIT_WORK(&sw->work, av_selfdel_work_fn);
   queue_work(av_wq, &sw->work);
 }

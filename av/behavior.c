@@ -803,28 +803,6 @@ int av_behavior_protect_del(const char *path) {
   return ret;
 }
 
-/* The address space of the process `task` belongs to. A group leader that
- * has exited keeps its task_struct (and is what a tgid pid names) while
- * other threads run, but has no mm of its own any more. The mm is shared,
- * so any live thread's is the process's. Looking only at the leader would
- * read "no mm" as "not protected". Caller drops it with mmput(); NULL when
- * the whole group is past exit_mm(). */
-static struct mm_struct *av_group_get_mm(struct task_struct *task) {
-  struct mm_struct *mm = get_task_mm(task);
-  struct task_struct *t;
-
-  if (mm)
-    return mm;
-  rcu_read_lock();
-  for_each_thread(task, t) {
-    mm = get_task_mm(t);
-    if (mm)
-      break;
-  }
-  rcu_read_unlock();
-  return mm;
-}
-
 /* Resolves target_pid's own exe path (task->mm->exe_file, i.e. what
  * ACTUALLY exec'd - not any path string a caller might be passing
  * around for logging) and checks it against the protected list.
@@ -846,22 +824,26 @@ static struct mm_struct *av_group_get_mm(struct task_struct *task) {
 bool av_behavior_target_is_protected(struct pid *target_pid, char *path_out,
                                      size_t path_out_len) {
   struct task_struct *task;
-  struct mm_struct *mm;
+  struct mm_struct *mm = NULL;
   struct file *exe_file;
   char *buf;
   bool protected = false;
 
+  /* Any thread will do, they share the mm - but not just target_pid's
+   * own: a leader that has exited while other threads live on has none. */
   rcu_read_lock();
   task = pid_task(target_pid, PIDTYPE_PID);
-  if (task)
-    get_task_struct(task);
+  if (task) {
+    struct task_struct *t;
+
+    for_each_thread(task, t) {
+      mm = get_task_mm(t);
+      if (mm)
+        break;
+    }
+  }
   rcu_read_unlock();
 
-  if (!task)
-    return false;
-
-  mm = av_group_get_mm(task);
-  put_task_struct(task);
   if (!mm)
     return false;
 
