@@ -1302,6 +1302,18 @@ static int burst_tmpfile(int i) {
   return fd < 0 ? -1 : close(fd);
 }
 
+/* The kernel opens a file of its own for each queue, but the program has not
+ * written to any file. */
+static int burst_mqueues(int i) {
+  struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
+  char name[32];
+  mqd_t q;
+
+  snprintf(name, sizeof(name), "/q%d", i);
+  q = mq_open(name, O_CREAT | O_RDWR, 0600, &attr);
+  return q == (mqd_t)-1 || mq_close(q) != 0 ? -1 : mq_unlink(name);
+}
+
 static int check_bursts(void) {
   static const struct {
     const char *what;
@@ -1315,6 +1327,7 @@ static int check_bursts(void) {
       {"control: burst of O_TMPFILE opens", burst_tmpfile, "/tmp/burst", NULL},
       {"control: burst of writes to one file", burst_symlinks, "/tmp/burst",
        NULL},
+      {"control: burst of message queues", burst_mqueues, "/tmp/burst", NULL},
   };
   char path[64], needle[128];
   int code, sig, failed = 0;

@@ -90,6 +90,7 @@
 #include <linux/compat.h> /* is_compat_task() */
 #include <linux/binfmts.h>
 #include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/crypto.h>
 #include <linux/dcache.h>
 #include <linux/delay.h>
@@ -1863,8 +1864,10 @@ static void av_look_above_chroot(const struct dentry *dentry, char *path,
  * opens that the kernel went on to refuse.
  *
  * The flags are read on entry, because a successful open clears O_CREAT,
- * O_EXCL and O_TRUNC. Everything else happens on return, once the open is
- * known to have succeeded; the file cannot go away before that, since the
+ * O_EXCL and O_TRUNC. Everything else happens on return, once the file has
+ * been opened. (The kernel can still fail the call after that, if O_TRUNC
+ * was given and truncating is refused. That counts all the same: the caller
+ * was let into the file for writing.) The file cannot go away before that, since the
  * caller holds it. No reference is held in between: unregistering a
  * kretprobe drops the calls in progress without running their return
  * handler, and an open can block for as long as a FUSE server likes. */
@@ -1961,11 +1964,32 @@ static int av_open_entry(struct kretprobe_instance *ri,
   return 0;
 }
 
+/* dentry_open() goes through vfs_open() too. The kernel uses it for files
+ * the caller did not ask to open: eCryptfs opens the file underneath for
+ * writing even when the caller is reading, overlayfs opens a temporary file
+ * to copy one up, and a POSIX message queue is a file inside. Counting those
+ * could kill a program for a bulk change it did not make. (vfs_open_consume()
+ * is not called from there.)
+ *
+ * They are told apart by the return address, which av_open_hook_init() finds
+ * out by calling dentry_open() itself. 0: not known, nothing is left out. */
+static unsigned long av_dentry_open_ret;
+static const struct task_struct *av_open_learner;
+static unsigned long av_open_learned;
+
 static int av_vfs_open_entry(struct kretprobe_instance *ri,
                              struct pt_regs *regs) {
   const struct path *path =
       (const struct path *)regs_get_kernel_argument(regs, 0);
+  unsigned long ret_addr = procedure_link_pointer(regs);
+  unsigned long skip = READ_ONCE(av_dentry_open_ret);
 
+  if (READ_ONCE(av_open_learner) == current)
+    WRITE_ONCE(av_open_learned, ret_addr);
+  if (skip && ret_addr == skip) {
+    atomic_inc(&av_open_hits);
+    return 1;
+  }
   return av_open_entry(ri,
                        (const struct file *)regs_get_kernel_argument(regs, 1),
                        path ? path->dentry : NULL);
@@ -2028,7 +2052,8 @@ static int __init av_open_hook_register(struct kretprobe *kr,
 
 static int __init av_open_hook_init(void) {
   const char *symbol = "vfs_open_consume";
-  struct file *f;
+  unsigned long by_path, by_dentry;
+  struct file *f, *f2;
   int hits, ret;
 
   ret = av_open_hook_register(&kr_open, symbol, av_vfs_open_entry);
@@ -2051,12 +2076,24 @@ static int __init av_open_hook_init(void) {
   /* A probe can register and still never fire: the compiler may have
    * inlined the function, or a later kernel may stop calling it. */
   hits = atomic_read(&av_open_hits);
+  WRITE_ONCE(av_open_learner, current);
   f = filp_open("/", O_RDONLY | O_DIRECTORY, 0);
   if (IS_ERR(f)) {
+    WRITE_ONCE(av_open_learner, NULL);
     pr_warn("kernel-av: could not test the open hook: %ld\n", PTR_ERR(f));
     return 0;
   }
+  by_path = xchg(&av_open_learned, 0);
+  f2 = dentry_open(&f->f_path, O_RDONLY | O_DIRECTORY, current_cred());
+  by_dentry = READ_ONCE(av_open_learned);
+  WRITE_ONCE(av_open_learner, NULL);
+  if (!IS_ERR(f2))
+    fput(f2);
   filp_close(f, NULL);
+  /* The two are equal if another tracer has put its own return address in
+   * place of the real one. Skipping that would skip every open. */
+  if (by_path && by_dentry != by_path)
+    WRITE_ONCE(av_dentry_open_ret, by_dentry);
   if (atomic_read(&av_open_hits) == hits)
     pr_err("kernel-av: the probe on %s never fires on this kernel - writes "
            "to sensitive files and bulk file changes are NOT detected\n",
