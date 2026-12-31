@@ -911,7 +911,10 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
   char needle[96];
   int code, sig, logged, killed;
 
-  wait_for_exit(pid, 15000, &code, &sig);
+  /* On a timeout wait_for_exit() kills the child itself and reports that
+   * SIGKILL: a hung child must not pass for av.ko's kill. */
+  if (!wait_for_exit(pid, 15000, &code, &sig))
+    sig = 0;
   killed = sig == SIGKILL;
   snprintf(needle, sizeof(needle), "reason=\"%s\" pid=%d\n",
            c->op == OP_RENAME ? "rename involving sensitive path"
@@ -989,7 +992,8 @@ static int check_chroot_rename_burst(void) {
     usleep(1500 * 1000); /* let the asynchronous kill land */
     _exit(43);
   }
-  wait_for_exit(pid, 15000, &code, &sig);
+  if (!wait_for_exit(pid, 15000, &code, &sig))
+    sig = 0; /* timed out: not av.ko's kill */
   snprintf(needle, sizeof(needle), "encryption pass)\" pid=%d\n", (int)pid);
   outmsg("QEMU_TEST: chroot rename burst -> exit=%d sig=%d\n", code, sig);
   if (sig != SIGKILL || !strstr(read_kernel_log(), needle)) {

@@ -2001,7 +2001,10 @@ static int handler_pre_openat2(struct kprobe *p, struct pt_regs *regs) {
  * The parent directories are locked by the caller, so the names cannot
  * change under the handler. The path is rendered right here rather than in
  * the worker, so renaming an ancestor afterwards does not change the
- * verdict. */
+ * verdict. The exception is a caller in a plain chroot(): its path as seen
+ * from outside can only be rendered in the worker (d_path() uses the
+ * calling task's root, and the kernel exports no form that does not), so an
+ * ancestor renamed before the worker runs is seen under its new name. */
 
 /* A rendered directory plus '/' plus one name always fits. */
 #define AV_EVENT_PATH_MAX (PATH_MAX + NAME_MAX + 2)
@@ -2058,8 +2061,10 @@ static void av_render_late(const struct path *dir, const char *entry,
  * without privileges, in a user namespace) would delete "/id_ed25519". The
  * worker then renders the path from outside as well. A container or a
  * switch_root()ed system has a mount root here instead, and is not affected.
- * The mount is freed after an RCU grace period, and a chroot() racing this
- * read can only give the answer for its other side. */
+ * The mount is freed after an RCU grace period. A thread sharing this
+ * task's fs_struct can chroot() at any time, so callers ask both before and
+ * after rendering; only a root changed and changed back between the two
+ * goes unnoticed. */
 static bool av_task_is_chrooted(void) {
   const struct fs_struct *fs = current->fs;
   const struct vfsmount *mnt;
@@ -2119,8 +2124,9 @@ static int schedule_remove_work(const struct path *dir,
   rw = kmalloc(sizeof(*rw), GFP_ATOMIC);
   if (!rw)
     return 0;
-  av_render_entry(dir, dentry, rw->path);
   rw->late = av_task_is_chrooted();
+  av_render_entry(dir, dentry, rw->path);
+  rw->late |= av_task_is_chrooted();
   if ((!rw->late && !av_behavior_removal_is_flagged(rw->path)) ||
       !av_work_admit_nonexec()) {
     kfree(rw);
@@ -2215,9 +2221,10 @@ static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
     return 0;
   }
 
+  rw->late = av_task_is_chrooted();
   av_render_entry(old_dir, old_dentry, rw->oldpath);
   av_render_entry(new_dir, new_dentry, rw->newpath);
-  rw->late = av_task_is_chrooted();
+  rw->late |= av_task_is_chrooted();
   if (rw->late) {
     rw->old_dir = *old_dir;
     rw->new_dir = *new_dir;
