@@ -1694,6 +1694,27 @@ static bool av_task_is_chrooted(void) {
   return chrooted;
 }
 
+/* By the time the worker looks from outside, the caller can have renamed
+ * the directory it was chrooted into. So look above the chroot in the hook
+ * too, as far as that is possible in atomic context: up to the root of the
+ * file's own filesystem. If that name is sensitive, it replaces `path`
+ * (`size` bytes). */
+static void av_look_above_chroot(const struct dentry *dentry, char *path,
+                                 size_t size) {
+  char *buf;
+  const char *p;
+
+  if (av_behavior_removal_is_flagged(path))
+    return;
+  buf = kmalloc(PATH_MAX, GFP_ATOMIC);
+  if (!buf)
+    return;
+  p = dentry_path_raw(dentry, buf, PATH_MAX);
+  if (!IS_ERR(p) && av_behavior_removal_is_flagged(p))
+    strscpy(path, p, size);
+  kfree(buf);
+}
+
 /* ---- open hook: write-intent opens (rapid modification + sensitive-path
  * write heuristics) ----
  *
@@ -1853,6 +1874,7 @@ static int av_open_return(struct kretprobe_instance *ri,
   av_render_file(path, ow->path);
   ow->late |= av_task_is_chrooted();
   if (ow->late) {
+    av_look_above_chroot(path->dentry, ow->path, sizeof(ow->path));
     ow->file = *path;
     path_get(&ow->file);
   }
@@ -1967,6 +1989,8 @@ static int schedule_remove_work(const struct path *dir,
   rw->late = av_task_is_chrooted();
   av_render_entry(dir, dentry, rw->path);
   rw->late |= av_task_is_chrooted();
+  if (rw->late)
+    av_look_above_chroot(dentry, rw->path, sizeof(rw->path));
   if ((!rw->late && !av_behavior_removal_is_flagged(rw->path)) ||
       !av_work_admit_nonexec()) {
     kfree(rw);
@@ -2066,6 +2090,8 @@ static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
   av_render_entry(new_dir, new_dentry, rw->newpath);
   rw->late |= av_task_is_chrooted();
   if (rw->late) {
+    av_look_above_chroot(old_dentry, rw->oldpath, sizeof(rw->oldpath));
+    av_look_above_chroot(new_dentry, rw->newpath, sizeof(rw->newpath));
     rw->old_dir = *old_dir;
     rw->new_dir = *new_dir;
     path_get(&rw->old_dir);
