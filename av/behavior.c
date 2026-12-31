@@ -1851,9 +1851,10 @@ static bool is_extension_append_rename(const char *old_path,
   return new_base[old_len] == '.';
 }
 
-/* Shared kill-and-log helper - same pid_task/rcu_read_lock/send_sig
- * pattern used in main.c's execve path, duplicated here rather than
- * shared across modules to keep behavior.c self-contained.
+/* Shared kill-and-log helper - like main.c's av_kill(), duplicated here
+ * rather than shared across modules to keep behavior.c self-contained.
+ * Always writes one record: killed, suppressed by the PID-1 guard or the
+ * protected list, or already gone.
  *
  * SAFETY NET: never target PID 1, full stop, regardless of what
  * triggered detection. Killing init can panic the kernel outright.
@@ -1869,7 +1870,6 @@ static bool is_extension_append_rename(const char *old_path,
  * av_kill - see its comment for why. */
 static void kill_with_reason(struct pid *target_pid, const char *path,
                              const char *reason) {
-  struct task_struct *task;
   char *protected_path;
   char *esc_path;
   char esc_reason[512];
@@ -1919,15 +1919,24 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
   }
   kfree(protected_path);
 
-  rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
+  /* kill_pid(), not send_sig(): send_sig() is directed at one thread, and
+   * to a group leader that has already exited (a zombie, still the task a
+   * tgid pid names while other threads run) it does not start a group exit,
+   * so the rest of the process would carry on. kill_pid() picks a live
+   * thread. priv=1: this is the module acting, not a signal from user
+   * space.
+   *
+   * -ESRCH: this runs in a worker, and by now the process exited by itself
+   * or another worker killed it. What it did still happened, so record it,
+   * but without claiming a kill. */
+  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH)
     pr_alert("kernel-av: event=detected action=kill type=behavioral "
              "path=\"%s\" reason=\"%s\" pid=%d\n",
              log_path, esc_reason, pid_nr(target_pid));
-    send_sig(SIGKILL, task, 0);
-  }
-  rcu_read_unlock();
+  else
+    pr_alert("kernel-av: event=detected action=none type=behavioral "
+             "path=\"%s\" reason=\"%s\" pid=%d target=exited\n",
+             log_path, esc_reason, pid_nr(target_pid));
   kfree(esc_path);
 }
 

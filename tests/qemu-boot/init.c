@@ -973,6 +973,99 @@ static void move_sd_z_image(void) {
     die("symlink /tmp/sd_z/alias -> /tmp/sd_zc");
 }
 
+/* The kernel log line holding `needle`, up to 5 s after the fact, copied to
+ * `line`; returns 0 if there is none. */
+static int find_log_line(const char *needle, char *line, size_t size) {
+  int i;
+
+  for (i = 0; i < 50; i++) {
+    const char *log = read_kernel_log();
+    const char *p = strstr(log, needle);
+
+    if (p) {
+      const char *start = p;
+
+      while (start > log && start[-1] != '\n')
+        start--;
+      snprintf(line, size, "%.*s", (int)strcspn(start, "\n"), start);
+      return 1;
+    }
+    usleep(100 * 1000);
+  }
+  return 0;
+}
+
+/* av.ko's verdict comes from a worker. A process that is gone by then cannot
+ * be killed any more, but what it did must still be in the log, and not as a
+ * kill. */
+static int check_exited_cases(void) {
+  char needle[160], line[1024];
+  int i, status, gone = 0, failed = 0;
+  pid_t pid;
+  /* On the stack, so resident in the child: av.ko cannot read a cold path
+   * string from its hook. */
+  char eicar[] = "/tmp/eicar_gone.com", key[] = "/tmp/gone/.ssh/key";
+
+  if (mkdir("/tmp/gone", 0755) != 0 || mkdir("/tmp/gone/.ssh", 0700) != 0)
+    die("mkdir(exited case)");
+  write_file(eicar, EICAR);
+  /* Hold the verdict back until the process has been reaped. */
+  write_param_int(TOCTOU_DELAY_PARAM, 500);
+  pid = fork();
+  if (pid < 0)
+    die("fork(exited case)");
+  if (pid == 0) {
+    execl(eicar, eicar, (char *)NULL);
+    _exit(0); /* ENOEXEC: not a program, but av.ko has seen the exec */
+  }
+  if (waitpid(pid, &status, 0) != pid)
+    die("waitpid(exited case)");
+  snprintf(needle, sizeof(needle), " pid=%d dev=", (int)pid);
+  if (!find_log_line(needle, line, sizeof(line)))
+    line[0] = '\0';
+  write_param_int(TOCTOU_DELAY_PARAM, 0);
+  outmsg("QEMU_TEST: exited case (exec): status 0x%x, log: %s\n", status,
+         line);
+  if (status != 0 ||
+      !strstr(line, "event=detected action=none type=signature "
+                    "path=\"/tmp/eicar_gone.com\"") ||
+      !strstr(line, " target=exited")) {
+    outmsg("QEMU_TEST: FAIL: exited case (exec): expected a normal exit and "
+           "an action=none target=exited line\n");
+    failed = 1;
+  }
+
+  /* No way to hold this verdict back, so either side can win. */
+  for (i = 0; i < 20; i++) {
+    int killed, none;
+
+    write_file(key, "x");
+    pid = fork();
+    if (pid < 0)
+      die("fork(exited case)");
+    if (pid == 0)
+      _exit(unlink(key) != 0);
+    if (waitpid(pid, &status, 0) != pid)
+      die("waitpid(exited case)");
+    snprintf(needle, sizeof(needle),
+             "reason=\"deletion of sensitive path\" pid=%d", (int)pid);
+    if (!find_log_line(needle, line, sizeof(line)))
+      line[0] = '\0';
+    killed = strstr(line, "action=kill") != NULL;
+    none = strstr(line, "action=none") && strstr(line, " target=exited");
+    gone += none;
+    if (killed == none || (WIFEXITED(status) && WEXITSTATUS(status) != 0)) {
+      outmsg("QEMU_TEST: FAIL: exited case (unlink %d): status 0x%x, log: %s\n",
+             i, status, line);
+      failed = 1;
+    }
+  }
+  outmsg("QEMU_TEST: exited case (unlink): %d of 20 were gone before the "
+         "verdict\n",
+         gone);
+  return failed;
+}
+
 int main(int argc, char *const argv[]) {
   if (argc > 1 && !strcmp(argv[1], "--clean-marker")) {
     _exit(42);
@@ -2151,6 +2244,13 @@ int main(int argc, char *const argv[]) {
     }
     outmsg("QEMU_TEST: sensitive path log-only check passed\n");
   }
+
+  if (check_exited_cases()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    poweroff_now();
+    return 1;
+  }
+  outmsg("QEMU_TEST: exited process check passed\n");
 
   /* ---- Regression case: exec-time TOCTOU (issue #45, the second half
    * of #2) ----
