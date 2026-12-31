@@ -824,22 +824,26 @@ int av_behavior_protect_del(const char *path) {
 bool av_behavior_target_is_protected(struct pid *target_pid, char *path_out,
                                      size_t path_out_len) {
   struct task_struct *task;
-  struct mm_struct *mm;
+  struct mm_struct *mm = NULL;
   struct file *exe_file;
   char *buf;
   bool protected = false;
 
+  /* Any thread will do, they share the mm - but not just target_pid's
+   * own: a leader that has exited while other threads live on has none. */
   rcu_read_lock();
   task = pid_task(target_pid, PIDTYPE_PID);
-  if (task)
-    get_task_struct(task);
+  if (task) {
+    struct task_struct *t;
+
+    for_each_thread(task, t) {
+      mm = get_task_mm(t);
+      if (mm)
+        break;
+    }
+  }
   rcu_read_unlock();
 
-  if (!task)
-    return false;
-
-  mm = get_task_mm(task);
-  put_task_struct(task);
   if (!mm)
     return false;
 
