@@ -1737,7 +1737,9 @@ static bool path_has_bounded_substring(const char *path, const char *needle) {
   return false;
 }
 
-static bool path_is_sensitive(const char *path) {
+/* `rooted`: whether `path` starts at the real root, which is what the prefix
+ * entries are about. If not, only the substring entries are tried. */
+static bool path_matches_sensitive(const char *path, bool rooted) {
   /* Same NULL-initializer workaround as hash_is_trusted() above. */
   struct av_sensitive_entry *e = NULL;
   bool sensitive = false;
@@ -1757,7 +1759,7 @@ static bool path_is_sensitive(const char *path) {
   hash_for_each_rcu(sensitive_table, bkt, e, node) {
     if (e->kind == AV_SENSITIVE_KIND_PREFIX) {
       size_t len = strlen(e->path);
-      if (!strncmp(path, e->path, len)) {
+      if (rooted && !strncmp(path, e->path, len)) {
         sensitive = true;
         break;
       }
@@ -1773,8 +1775,16 @@ static bool path_is_sensitive(const char *path) {
   return sensitive;
 }
 
+static bool path_is_sensitive(const char *path) {
+  return path_matches_sensitive(path, true);
+}
+
 bool av_behavior_removal_is_flagged(const char *path) {
   return !path_is_pseudo_fs(path) && path_is_sensitive(path);
+}
+
+bool av_behavior_unrooted_is_flagged(const char *path) {
+  return !path_is_pseudo_fs(path) && path_matches_sensitive(path, false);
 }
 
 static const char *path_basename(const char *path) {
