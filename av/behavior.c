@@ -1912,8 +1912,8 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
    * formatted reason cannot silently regress this. esc_reason is
    * stack-sized: current reasons fit in ~64 bytes; the escaper
    * truncates safely regardless. */
-  esc_path = kmalloc(PATH_MAX, GFP_KERNEL);
-  log_path = esc_path ? av_escape_log_str(path, esc_path, PATH_MAX)
+  esc_path = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
+  log_path = esc_path ? av_escape_log_path(path, esc_path)
                       : "<path-escape-oom>";
   av_escape_log_str(reason, esc_reason, sizeof(esc_reason));
 
@@ -1935,9 +1935,9 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
   protected_path = kmalloc(PATH_MAX, GFP_KERNEL);
 
   if (av_behavior_target_is_protected(target_pid, protected_path, PATH_MAX)) {
-    char *esc_prot = kmalloc(PATH_MAX, GFP_KERNEL);
+    char *esc_prot = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
     const char *log_prot = esc_prot && protected_path
-        ? av_escape_log_str(protected_path, esc_prot, PATH_MAX)
+        ? av_escape_log_path(protected_path, esc_prot)
         : (protected_path ? "<path-escape-oom>" : "?");
     pr_alert("kernel-av: event=suppressed action=none type=behavioral "
              "path=\"%s\" reason=\"%s\" pid=%d protected_exe=\"%s\"\n",
@@ -1968,16 +1968,16 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
  * of a rename (either end can be the sensitive one), NULL otherwise. */
 static void log_sensitive(struct pid *target_pid, const char *oldpath,
                           const char *path, const char *reason) {
-  char *esc_path = kmalloc(PATH_MAX, GFP_KERNEL);
-  char *esc_old = oldpath ? kmalloc(PATH_MAX, GFP_KERNEL) : NULL;
-  const char *log_path = esc_path ? av_escape_log_str(path, esc_path, PATH_MAX)
+  char *esc_path = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
+  char *esc_old = oldpath ? kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL) : NULL;
+  const char *log_path = esc_path ? av_escape_log_path(path, esc_path)
                                   : "<path-escape-oom>";
 
   if (oldpath)
     pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
                         "path=\"%s\" oldpath=\"%s\" reason=\"%s\" pid=%d\n",
                         log_path,
-                        esc_old ? av_escape_log_str(oldpath, esc_old, PATH_MAX)
+                        esc_old ? av_escape_log_path(oldpath, esc_old)
                                 : "<path-escape-oom>",
                         reason, pid_nr(target_pid));
   else
