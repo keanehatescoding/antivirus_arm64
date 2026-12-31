@@ -629,7 +629,7 @@ static void resolve_absolute_path(const char *path, const struct path *base,
      * resolved dentry instead - see struct av_exec_ident in
      * behavior.c.)
      *
-     * Known, accepted tradeoff: path_is_sensitive() in behavior.c
+     * Known, accepted tradeoff: classify_path() in behavior.c
      * also runs against this output, and its "/boot/" prefix check
      * (and, in practice, its "/etc/passwd"-shaped substring checks
      * too, whenever the sensitive directory context lived in `dirpath`
@@ -2209,25 +2209,30 @@ static bool av_task_is_chrooted(void) {
   return chrooted;
 }
 
-/* By the time the worker looks from outside, the caller can have renamed
- * the directory it was chrooted into. So look above the chroot in the hook
- * too, as far as that is possible in atomic context: up to the root of the
- * file's own filesystem. That leaves out where it is mounted, so entries like
- * /boot/ are left to the worker. If the name is sensitive, it replaces `path`
- * (AV_EVENT_PATH_MAX bytes). */
-static void av_look_above_chroot(const struct dentry *dentry, char *path) {
-  char *buf;
-  const char *p;
+/* By the time the worker looks from outside a chroot, someone can have
+ * renamed the directory the caller is chrooted into. So look above it in the
+ * hook too, as far as atomic context allows: up to the root of the file's own
+ * filesystem. That leaves out where the filesystem is mounted, so only
+ * av_behavior_unrooted_is_flagged() entries count, which hold everywhere;
+ * those like /boot/ are left to the worker. `inside` is the path within the
+ * chroot. Returns the name that kills, for the caller to
+ * kfree(), or NULL if there is none or `inside` kills by itself. */
+static char *av_look_above_chroot(const struct dentry *dentry,
+                                  const char *inside) {
+  char *buf, *p;
 
-  if (av_behavior_removal_is_flagged(path))
-    return;
+  if (av_behavior_removal_class(inside) == AV_PATH_KILL)
+    return NULL;
   buf = kmalloc(PATH_MAX, GFP_ATOMIC);
   if (!buf)
-    return;
+    return NULL;
   p = dentry_path_raw(dentry, buf, PATH_MAX);
-  if (!IS_ERR(p) && av_behavior_unrooted_is_flagged(p))
-    strscpy(path, p, AV_EVENT_PATH_MAX);
-  kfree(buf);
+  if (IS_ERR(p) || !av_behavior_unrooted_is_flagged(p)) {
+    kfree(buf);
+    return NULL;
+  }
+  memmove(buf, p, strlen(p) + 1);
+  return buf;
 }
 
 struct av_remove_work {
@@ -2243,12 +2248,17 @@ static void av_remove_work_fn(struct work_struct *w) {
   struct av_remove_work *rw = container_of(w, struct av_remove_work, work);
 
   if (rw->late) {
-    if (!av_behavior_removal_is_flagged(rw->path)) {
+    enum av_path_class cls = av_behavior_removal_class(rw->path);
+
+    /* The higher class of the two names decides: one that is only logged
+     * must not hide one that kills. */
+    if (cls != AV_PATH_KILL) {
       char *buf = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
 
       if (buf) {
         av_render_late(&rw->dir, rw->path, buf);
-        strscpy(rw->path, buf, sizeof(rw->path));
+        if (av_behavior_removal_class(buf) > cls)
+          strscpy(rw->path, buf, sizeof(rw->path));
         kfree(buf);
       }
     }
@@ -2277,9 +2287,14 @@ static int schedule_remove_work(const struct path *dir,
   rw->late = av_task_is_chrooted();
   av_render_entry(dir, dentry, rw->path);
   rw->late |= av_task_is_chrooted();
-  if (rw->late)
-    av_look_above_chroot(dentry, rw->path);
-  if ((!rw->late && !av_behavior_removal_is_flagged(rw->path)) ||
+  if (rw->late) {
+    char *outside = av_look_above_chroot(dentry, rw->path);
+
+    if (outside)
+      strscpy(rw->path, outside, sizeof(rw->path));
+    kfree(outside);
+  }
+  if ((!rw->late && av_behavior_removal_class(rw->path) == AV_PATH_NORMAL) ||
       !av_work_admit_nonexec()) {
     kfree(rw);
     return 0;
@@ -2318,29 +2333,35 @@ struct av_rename_work {
   struct path old_dir;    /* both pinned only if `late` */
   struct path new_dir;
   bool late;
+  char *old_outside; /* av_look_above_chroot() results, freed by the worker. */
+  char *new_outside; /* Kept apart from the names below, which the burst
+                      * check and its exclusions need as the caller sees them */
   char oldpath[AV_EVENT_PATH_MAX];
   char newpath[AV_EVENT_PATH_MAX];
 };
 
 static void av_rename_work_fn(struct work_struct *w) {
   struct av_rename_work *rw = container_of(w, struct av_rename_work, work);
-  char *old_late = NULL;
-  char *new_late = NULL;
 
   if (rw->late) {
-    old_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-    new_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-    if (old_late)
-      av_render_late(&rw->old_dir, rw->oldpath, old_late);
-    if (new_late)
-      av_render_late(&rw->new_dir, rw->newpath, new_late);
+    /* A name the hook already found to be sensitive stays as it was. */
+    if (!rw->old_outside) {
+      rw->old_outside = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+      if (rw->old_outside)
+        av_render_late(&rw->old_dir, rw->oldpath, rw->old_outside);
+    }
+    if (!rw->new_outside) {
+      rw->new_outside = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+      if (rw->new_outside)
+        av_render_late(&rw->new_dir, rw->newpath, rw->new_outside);
+    }
     path_put(&rw->old_dir);
     path_put(&rw->new_dir);
   }
-  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, old_late,
-                           new_late, rw->target_pid);
-  kfree(new_late);
-  kfree(old_late);
+  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, rw->old_outside,
+                           rw->new_outside, rw->target_pid);
+  kfree(rw->new_outside);
+  kfree(rw->old_outside);
 
   put_pid(rw->target_pid);
   kfree(rw);
@@ -2377,9 +2398,11 @@ static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
   av_render_entry(old_dir, old_dentry, rw->oldpath);
   av_render_entry(new_dir, new_dentry, rw->newpath);
   rw->late |= av_task_is_chrooted();
+  rw->old_outside = NULL;
+  rw->new_outside = NULL;
   if (rw->late) {
-    av_look_above_chroot(old_dentry, rw->oldpath);
-    av_look_above_chroot(new_dentry, rw->newpath);
+    rw->old_outside = av_look_above_chroot(old_dentry, rw->oldpath);
+    rw->new_outside = av_look_above_chroot(new_dentry, rw->newpath);
     rw->old_dir = *old_dir;
     rw->new_dir = *new_dir;
     path_get(&rw->old_dir);

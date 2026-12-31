@@ -100,18 +100,10 @@ void av_behavior_record_exec(pid_t pid, const char *path,
 void av_behavior_check_openat(pid_t pid, const char *path, int flags,
                                struct pid *target_pid);
 
-/* True if removing `path` would be flagged: it matches the sensitive-path
- * list and is not on a pseudo-filesystem. Safe in atomic context. */
-bool av_behavior_removal_is_flagged(const char *path);
-/* The same for a path that starts at the root of some filesystem, wherever
- * that is mounted: "/boot/x" may be /mnt/image/boot/x, so entries that match
- * from the start of the path only are left out. */
-bool av_behavior_unrooted_is_flagged(const char *path);
-
 /* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
  * `path` (the absolute path of the entry the kernel resolved) is on the
- * sensitive-path
- * list. Trust status does NOT exempt this check. The self-delete
+ * sensitive-path list, or only logs it, depending on enum av_path_class
+ * below. Trust status does NOT exempt this check. The self-delete
  * heuristic is not here: it is decided on the resolved dentry, see
  * av_behavior_exec_ident_match(). */
 void av_behavior_check_unlink(const char *path, struct pid *target_pid);
@@ -196,21 +188,28 @@ int av_behavior_protect_del(const char *path);
 int av_behavior_protect_proc_init(void);
 void av_behavior_protect_proc_exit(void);
 
-/* Sensitive-path list: the substring/prefix set that
+/* Sensitive-path list: the set of paths that
  * av_behavior_check_openat()/_unlink()/_rename() flag as a strongest-
  * single-event signal. Unlike the volume-based heuristics this list is
- * NOT exempted for trusted processes - a match here always fires. Two
- * kinds:
+ * NOT exempted for trusted processes - a match here always fires. A
+ * match either kills or, for paths package updates and image builders
+ * routinely touch, is only logged (action=log). If a path matches
+ * several entries, a kill wins. Four kinds:
  *   - AV_SENSITIVE_KIND_SUBSTRING: matches anywhere in the path,
  *     bounded by a '/' or end-of-string on the right (see
  *     path_has_bounded_substring() in behavior.c). Right for anchored
- *     needles like "/etc/passwd" or "/.ssh/" whose false-positive risk
- *     on a naive strstr() is negligible.
+ *     needles like "/.ssh/" whose false-positive risk on a naive
+ *     strstr() is negligible. Kills.
  *   - AV_SENSITIVE_KIND_PREFIX: strict left-anchored prefix match at
  *     the start of the path. Right for short, common needles like
- *     "/boot/" whose bare substring would fire on any path containing
- *     a directory literally named "boot" - see the comment on
- *     sensitive_path_prefixes[]'s replacement in behavior.c.
+ *     "/etc/sudoers.d/" whose bare substring would fire on any path
+ *     containing a directory literally named the same. Kills.
+ *   - AV_SENSITIVE_KIND_FILE: a file or directory at a fixed place, like
+ *     "/etc/passwd". Kills there; the same name under another directory
+ *     (/tmp/build/etc/passwd) is only logged, unless the path could not
+ *     be resolved, as it may then be the real one. Matches whole path
+ *     components, so "/etc/passwd.bak" is neither. Must not end in '/'.
+ *   - AV_SENSITIVE_KIND_LOG_PREFIX: matches like _PREFIX, only logs.
  *
  * `path` is an absolute path (must start with '/'), size-capped at
  * PATH_MAX-1 like the protected list. Returns 0 on success, -EINVAL
@@ -218,8 +217,28 @@ void av_behavior_protect_proc_exit(void);
  * -EEXIST from _add on a duplicate, -ENOENT from _del if no such entry
  * exists. Same duplicate/lookup semantics as
  * av_behavior_protect_add()/_del() above. */
-#define AV_SENSITIVE_KIND_SUBSTRING 0
-#define AV_SENSITIVE_KIND_PREFIX    1
+#define AV_SENSITIVE_KIND_SUBSTRING  0
+#define AV_SENSITIVE_KIND_PREFIX     1
+#define AV_SENSITIVE_KIND_FILE       2
+#define AV_SENSITIVE_KIND_LOG_PREFIX 3
+
+/* What a write, delete or rename on a path leads to. Ordered: of several
+ * matches, or the two paths of a rename, the higher value decides. */
+enum av_path_class {
+  AV_PATH_NORMAL = 0,
+  AV_PATH_LOG,  /* logged with action=log, the process goes on */
+  AV_PATH_KILL, /* logged and the process is killed */
+};
+
+/* What removing `path` leads to, as av_behavior_check_unlink() decides it:
+ * paths on a pseudo-filesystem are always AV_PATH_NORMAL. Safe in atomic
+ * context. */
+enum av_path_class av_behavior_removal_class(const char *path);
+/* True if `path` matches an entry that kills wherever a filesystem is mounted,
+ * i.e. an AV_SENSITIVE_KIND_SUBSTRING one. For a path that starts at the root
+ * of some filesystem: "/etc/passwd" may be /mnt/image/etc/passwd there, so the
+ * other kinds say nothing about it. Safe in atomic context. */
+bool av_behavior_unrooted_is_flagged(const char *path);
 
 int av_behavior_sensitive_add(const char *path, int kind);
 int av_behavior_sensitive_del(const char *path);
