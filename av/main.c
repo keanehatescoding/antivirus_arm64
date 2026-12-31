@@ -1230,7 +1230,8 @@ static const struct proc_ops daemon_policy_proc_ops = {
 static struct proc_dir_entry *daemon_policy_proc_entry;
 
 /* The event=detected line of av_kill(). `ident` may be NULL: the line then
- * leaves out the dev/ino/size fields. */
+ * leaves out the dev/ino/size fields. The target field comes before the path:
+ * printk cuts a record off at 1024 bytes, and a path can be longer. */
 static void av_log_detection(struct pid *pid, const char *log_path,
                              const char *type, const char *esc_reason,
                              const struct av_file_identity *ident,
@@ -1239,15 +1240,15 @@ static void av_log_detection(struct pid *pid, const char *log_path,
   const char *target = killed ? "" : " target=exited";
 
   if (ident) {
-    pr_alert("kernel-av: event=detected action=%s type=%s "
-             "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld%s\n",
-             action, type, log_path, esc_reason, pid_nr(pid),
+    pr_alert("kernel-av: event=detected action=%s%s type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld\n",
+             action, target, type, log_path, esc_reason, pid_nr(pid),
              MAJOR(ident->dev), MINOR(ident->dev), ident->ino,
-             (long long)ident->size, target);
+             (long long)ident->size);
   } else {
-    pr_alert("kernel-av: event=detected action=%s type=%s "
-             "path=\"%s\" reason=\"%s\" pid=%d%s\n",
-             action, type, log_path, esc_reason, pid_nr(pid), target);
+    pr_alert("kernel-av: event=detected action=%s%s type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d\n",
+             action, target, type, log_path, esc_reason, pid_nr(pid));
   }
 }
 

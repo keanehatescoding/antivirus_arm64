@@ -1059,9 +1059,8 @@ static int check_exited_cases(void) {
   outmsg("QEMU_TEST: exited case (exec): status 0x%x, log: %s\n", status,
          line);
   if (status != 0 ||
-      !strstr(line, "event=detected action=none type=signature "
-                    "path=\"/tmp/eicar_gone.com\"") ||
-      !strstr(line, " target=exited")) {
+      !strstr(line, "event=detected action=none target=exited type=signature "
+                    "path=\"/tmp/eicar_gone.com\"")) {
     outmsg("QEMU_TEST: FAIL: exited case (exec): expected a normal exit and "
            "an action=none target=exited line\n");
     failed = 1;
