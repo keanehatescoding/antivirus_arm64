@@ -145,10 +145,9 @@ not oversights. A *new* way to defeat one of them is still very welcome:
   detected-and-killed rather than blocked — don't report that, but a way
   to defeat the *gate* on a mount it covers (or to evade it via a mount
   it does not cover) is very much in scope.
-- **arm64 only.** The behavioral hooks resolve `__arm64_sys_*` syscall
-  symbols by name and the module will not build or load on x86_64. (The
-  exec hook itself is arch-independent — `bprm_execve` /
-  `security_bprm_check` — but the rest is not.)
+- **arm64 only.** The open hook resolves `__arm64_sys_openat` by name and
+  handlers read arm64 registers, so the module will not build or load on
+  x86_64.
 
 ## Reporting
 
