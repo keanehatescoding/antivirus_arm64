@@ -161,6 +161,16 @@ jobs:
           ./scripts/config --enable CONFIG_CRYPTO_SHA256
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_NET
+          # The unlink/rename hooks probe security_path_*(), which exist
+          # only with CONFIG_SECURITY_PATH=y (av/main.c #error's without
+          # it). arm64's defconfig leaves it off; distro kernels get it
+          # from AppArmor or Landlock.
+          ./scripts/config --enable CONFIG_SECURITY
+          ./scripts/config --enable CONFIG_SECURITY_PATH
+          # init.c's unlink/rmdir/rename route cases also go in through
+          # io_uring, and mq_unlink() checks av.ko's dead-hook report.
+          ./scripts/config --enable CONFIG_IO_URING
+          ./scripts/config --enable CONFIG_POSIX_MQUEUE
           # ... plus what's needed to actually BOOT to a working init
           # and exec things, on top of just compiling: a console to
           # see anything at all, initramfs support, ELF exec (without
@@ -426,6 +436,18 @@ jobs:
             exit 1
           fi
 
+          # Deleting or renaming a sensitive path must be killed whichever
+          # way the call enters the kernel (io_uring included) and however
+          # the path is spelled; ordinary removals must not be.
+          if ! grep -q "QEMU_TEST: unlink/rmdir/rename route check passed" \
+               serial.log; then
+            echo "::error::init reported PASS but the unlink/rmdir/rename" \
+                 "route cases never printed their marker - they were" \
+                 "skipped or removed. A green run without them leaves" \
+                 "sensitive-path removal with no runtime coverage."
+            exit 1
+          fi
+
           # Issue #45: the exec-time TOCTOU case - the second half of #2,
           # also closed by #94 (the hash comes from the pinned
           # bprm->file). A green PASS without this marker means the race
@@ -438,6 +460,17 @@ jobs:
                  "case (#45) never printed its marker - the case was" \
                  "skipped or removed. A green run without it leaves the" \
                  "TOCTOU half of #2 with no runtime coverage."
+            exit 1
+          fi
+
+          # A fail-closed (no-verdict) kill must not land on an image the
+          # process exec'd after the one that went unverified, and must
+          # still land on one that a non-leader thread exec'd.
+          if ! grep -q "QEMU_TEST: fail-closed successor-image check passed" \
+               serial.log; then
+            echo "::error::init reported PASS but the fail-closed" \
+                 "successor-image case never printed its marker - the" \
+                 "case was skipped or removed."
             exit 1
           fi
 
