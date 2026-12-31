@@ -860,11 +860,28 @@ struct route_case {
   const char *chroot_dir; /* chroot here first */
   long want;              /* the call's result: 0 or -errno */
   int kill;               /* whether av.ko must kill the caller */
+  int hide;               /* then rename the .ssh it is chrooted into, before
+                           * av.ko's worker can look at it from outside */
 };
 
 static long do_route(const struct route_case *c) {
   int dfd = AT_FDCWD;
 
+  if (c->hide) {
+    struct route_case inner = *c;
+    struct sched_param sp = {.sched_priority = 1};
+    int rt = open("/tmp/rt", O_RDONLY | O_DIRECTORY);
+    long ret;
+
+    /* Real-time, so that on a one-CPU guest the worker has to wait. */
+    if (rt < 0 || sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+      _exit(44);
+    inner.hide = 0;
+    ret = do_route(&inner);
+    if (syscall(SYS_renameat2, rt, ".ssh", rt, "other", RENAME_EXCHANGE) != 0)
+      _exit(44);
+    return ret;
+  }
   if (c->chroot_dir && (chroot(c->chroot_dir) != 0 || chdir("/") != 0))
     _exit(44);
   if (c->dir) {
@@ -935,6 +952,7 @@ static pid_t start_route_case(const struct route_case *c) {
       (mkdir("/tmp/rt/.ssh", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/.ssh/dir", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/dir", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/other", 0755) != 0 && errno != EEXIST) ||
       (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST))
     die("route case fixtures");
   for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
@@ -958,7 +976,7 @@ static pid_t start_route_case(const struct route_case *c) {
 /* Waits for a case's child; returns nonzero (having said why) if the case
  * failed. */
 static int finish_route_case(const struct route_case *c, pid_t pid) {
-  char needle[96];
+  char needle[160], where[64] = "";
   int code, sig, logged, killed;
 
   /* On a timeout wait_for_exit() kills the child itself and reports that
@@ -966,7 +984,12 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
   if (!wait_for_exit(pid, 15000, &code, &sig))
     sig = 0;
   killed = sig == SIGKILL;
-  snprintf(needle, sizeof(needle), "reason=\"%s\" pid=%d\n",
+  /* The renaming in a `hide` case is sensitive too, so there the path (as
+   * seen from the root of the tmpfs on /tmp) tells the two kills apart. */
+  if (c->hide)
+    snprintf(where, sizeof(where), "path=\"/rt/.ssh%s\" ",
+             c->b ? c->b : c->a);
+  snprintf(needle, sizeof(needle), "%sreason=\"%s\" pid=%d\n", where,
            c->op == OP_RENAME ? "rename involving sensitive path"
                               : "deletion of sensitive path",
            (int)pid);
@@ -990,7 +1013,7 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
 static int check_protected_dead_leader(void) {
   static const struct route_case c = {
       "control: protected program, leader exited", R_DEAD_LEADER, OP_UNLINK,
-      "/tmp/rt/.ssh/key", 0, 0, 0, 0, 0};
+      "/tmp/rt/.ssh/key", 0, 0, 0, 0, 0, 0};
   char needle[96];
   int failed;
   pid_t pid;
@@ -2114,37 +2137,41 @@ int main(int argc, char *const argv[]) {
 #define SDIR "/tmp/rt/.ssh/dir"
 #define OUT "/tmp/rt/moved"
     static const struct route_case cases[] = {
-        {"unlinkat", R_SYSCALL, OP_UNLINK, KEY, 0, 0, 0, 0, 1},
-        {"unlinkat AT_REMOVEDIR", R_SYSCALL, OP_RMDIR, SDIR, 0, 0, 0, 0, 1},
-        {"renameat2 out", R_SYSCALL, OP_RENAME, KEY, OUT, 0, 0, 0, 1},
-        {"renameat2 in", R_SYSCALL, OP_RENAME, "/tmp/rt/plain", KEY, 0, 0, 0, 1},
-        {"io_uring unlink", R_IO_URING, OP_UNLINK, KEY, 0, 0, 0, 0, 1},
-        {"io_uring rmdir", R_IO_URING, OP_RMDIR, SDIR, 0, 0, 0, 0, 1},
-        {"io_uring rename", R_IO_URING, OP_RENAME, KEY, OUT, 0, 0, 0, 1},
+        {"unlinkat", R_SYSCALL, OP_UNLINK, KEY, 0, 0, 0, 0, 1, 0},
+        {"unlinkat AT_REMOVEDIR", R_SYSCALL, OP_RMDIR, SDIR, 0, 0, 0, 0, 1, 0},
+        {"renameat2 out", R_SYSCALL, OP_RENAME, KEY, OUT, 0, 0, 0, 1, 0},
+        {"renameat2 in", R_SYSCALL, OP_RENAME, "/tmp/rt/plain", KEY, 0, 0, 0, 1, 0},
+        {"io_uring unlink", R_IO_URING, OP_UNLINK, KEY, 0, 0, 0, 0, 1, 0},
+        {"io_uring rmdir", R_IO_URING, OP_RMDIR, SDIR, 0, 0, 0, 0, 1, 0},
+        {"io_uring rename", R_IO_URING, OP_RENAME, KEY, OUT, 0, 0, 0, 1, 0},
         /* The path spelled so that the string alone does not show it. */
         {"unlinkat, bare name in a dirfd", R_SYSCALL, OP_UNLINK, "key", 0,
-         "/tmp/rt/.ssh", 0, 0, 1},
+         "/tmp/rt/.ssh", 0, 0, 1, 0},
         {"unlink through a symlinked directory", R_SYSCALL, OP_UNLINK,
-         "/tmp/rt/alias/key", 0, 0, 0, 0, 1},
+         "/tmp/rt/alias/key", 0, 0, 0, 0, 1, 0},
         {"unlink inside a chroot", R_SYSCALL, OP_UNLINK, "/key", 0, 0,
-         "/tmp/rt/.ssh", 0, 1},
+         "/tmp/rt/.ssh", 0, 1, 0},
         {"rename inside a chroot", R_SYSCALL, OP_RENAME, "/key", "/key2", 0,
-         "/tmp/rt/.ssh", 0, 1},
+         "/tmp/rt/.ssh", 0, 1, 0},
+        {"unlink inside a chroot, then renamed", R_SYSCALL, OP_UNLINK, "/key",
+         0, 0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"rename inside a chroot, then renamed", R_SYSCALL, OP_RENAME, "/key",
+         "/key2", 0, "/tmp/rt/.ssh", 0, 1, 1},
         {"unlinkat, leader exited", R_DEAD_LEADER, OP_UNLINK, KEY, 0, 0, 0, 0,
-         1},
+         1, 0},
         /* And what must be left alone. These run side by side, each on a
          * file of its own, since every one of them sits out its full wait. */
         {"control: unlink", R_SYSCALL, OP_UNLINK, "/tmp/rt/plain", 0, 0, 0, 0,
-         0},
-        {"control: rmdir", R_SYSCALL, OP_RMDIR, "/tmp/rt/dir", 0, 0, 0, 0, 0},
-        {"control: rename", R_SYSCALL, OP_RENAME, "/tmp/rt/plain2", OUT, 0, 0,
          0, 0},
+        {"control: rmdir", R_SYSCALL, OP_RMDIR, "/tmp/rt/dir", 0, 0, 0, 0, 0, 0},
+        {"control: rename", R_SYSCALL, OP_RENAME, "/tmp/rt/plain2", OUT, 0, 0,
+         0, 0, 0},
         {"control: unlink in a harmless chroot", R_SYSCALL, OP_UNLINK,
-         "/plain3", 0, 0, "/tmp/rt", 0, 0},
+         "/plain3", 0, 0, "/tmp/rt", 0, 0, 0},
         {"control: unlink via .ssh/..", R_SYSCALL, OP_UNLINK,
-         "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0},
+         "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0, 0},
         {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,
-         "/tmp/rt/.ssh/none", 0, 0, 0, -ENOENT, 0},
+         "/tmp/rt/.ssh/none", 0, 0, 0, -ENOENT, 0, 0},
     };
 #undef KEY
 #undef SDIR
