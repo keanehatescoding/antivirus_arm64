@@ -1884,8 +1884,8 @@ static bool is_extension_append_rename(const char *old_path,
 /* Shared kill-and-log helper - like main.c's av_kill(), duplicated here
  * rather than shared across modules to keep behavior.c self-contained.
  * Always writes one record: killed, suppressed by the PID-1 guard or the
- * protected list, or already gone. Unlike av_kill() it signals the whole
- * thread group, so a tgid target works even when its leader has exited.
+ * protected list, or already gone. Like av_kill() it signals the process, so
+ * a tgid target works even when its leader has exited.
  *
  * SAFETY NET: never target PID 1, full stop, regardless of what
  * triggered detection. Killing init can panic the kernel outright.

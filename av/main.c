@@ -1339,9 +1339,11 @@ static void av_kill(struct av_work *aw, const char *path, const char *type,
     /* Signal first, log after: a console write can take milliseconds, and
      * here that would be time for another exec to commit between the check
      * and the kill. What remains is the few instructions between the two;
-     * closing that too would take exec_update_lock, which sleeps. */
-    kill_pid(pid, SIGKILL, 1);
-    av_log_detection(pid, log_path, type, esc_reason, ident, true);
+     * closing that too would take exec_update_lock, which sleeps. -ESRCH:
+     * the process was reaped in between, so this was not a kill. */
+    bool killed = kill_pid(pid, SIGKILL, 1) != -ESRCH;
+
+    av_log_detection(pid, log_path, type, esc_reason, ident, killed);
   }
   rcu_read_unlock();
 out:
