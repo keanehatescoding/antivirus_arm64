@@ -1106,6 +1106,53 @@ static int check_exited_cases(void) {
  * case forks a child that makes one call; the exec machinery is not
  * involved. */
 
+static void *write_and_exit_thread(void *path) {
+  struct sched_param sp = {.sched_priority = 1};
+
+  /* See unlink_and_exit_thread(). */
+  if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+    _exit(44);
+  if (open(path, O_WRONLY) < 0)
+    _exit(45);
+  syscall(SYS_exit, 0);
+  return NULL;
+}
+
+/* A second thread opens a sensitive file for writing and exits at once, while
+ * its process lives on. The process must be killed. */
+static int check_thread_open_case(void) {
+  static char key[] = "/tmp/thr/.ssh/key";
+  int i, code, sig;
+
+  if (mkdir("/tmp/thr", 0755) != 0 || mkdir("/tmp/thr/.ssh", 0700) != 0)
+    die("mkdir /tmp/thr/.ssh");
+  write_file(key, "x");
+  /* With more CPUs it is a race against the worker, so more than once. */
+  for (i = 0; i < 5; i++) {
+    pid_t pid = fork();
+
+    if (pid < 0)
+      die("fork(thread open case)");
+    if (pid == 0) {
+      pthread_t t;
+
+      if (pthread_create(&t, NULL, write_and_exit_thread, key) != 0)
+        _exit(44);
+      sleep(5);
+      _exit(43);
+    }
+    wait_for_exit(pid, 15000, &code, &sig);
+    if (sig != SIGKILL) {
+      outmsg("QEMU_TEST: FAIL: sensitive open by a thread that then exits: "
+             "exit=%d sig=%d, expected a kill (43 = survived, 44 = setup "
+             "broke, 45 = the open failed)\n",
+             code, sig);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* R_DEAD_LEADER: a plain call, made by a second thread once the thread group
  * leader has exited and is a zombie. */
 enum route { R_SYSCALL, R_IO_URING, R_DEAD_LEADER };
@@ -2722,6 +2769,13 @@ int main(int argc, char *const argv[]) {
     return 1;
   }
   outmsg("QEMU_TEST: exited process check passed\n");
+
+  if (check_thread_open_case()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    poweroff_now();
+    return 1;
+  }
+  outmsg("QEMU_TEST: thread open check passed\n");
 
   /* ---- Regression case: exec-time TOCTOU (issue #45, the second half
    * of #2) ----

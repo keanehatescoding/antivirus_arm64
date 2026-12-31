@@ -2054,7 +2054,7 @@ static void schedule_openat_work(const char __user *user_filename, int dfd,
 
   ow->flags = flags;
   ow->pid = task_tgid_nr(current);
-  ow->target_pid = get_task_pid(current, PIDTYPE_PID);
+  ow->target_pid = get_pid(task_tgid(current));
   INIT_WORK(&ow->work, av_openat_work_fn);
   queue_work(av_wq, &ow->work);
 }
