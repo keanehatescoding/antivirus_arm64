@@ -335,6 +335,21 @@ static void write_param_int(const char *path, int val) {
   close(fd);
 }
 
+/* Writes `text` to an existing /proc or /sys file (no O_CREAT/O_TRUNC,
+ * which such files do not take). */
+static void write_proc_str(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY);
+  size_t n = strlen(text);
+
+  if (fd < 0)
+    die("open proc file");
+  if (write(fd, text, n) != (ssize_t)n) {
+    close(fd);
+    die("write proc file");
+  }
+  close(fd);
+}
+
 /* Writes `n` copies of byte `c` to `path` (0700, like write_file()).
  * Used for the #51 slow-scan fixture below: an 8KB file of identical
  * bytes is content only a calibration rule cares about, and a fixed
@@ -739,6 +754,124 @@ static int saw_kill_reason(pid_t pid, const char *reason) {
            "reason=\"%s (possible dropper/backdoor)\" pid=%d\n", reason,
            (int)pid);
   return strstr(read_kernel_log(), needle) != NULL;
+}
+
+/* execs `path` --fc-linger; also a thread's start routine. */
+static void *fc_exec_linger(void *path) {
+  char *const nargv[] = {path, (char *)"--fc-linger", NULL};
+
+  execv(path, nargv);
+  _exit(47);
+}
+
+/* Waits up to `timeout_ms` for a type=fail-closed kernel log line that
+ * starts with `event`, names `path` and, if `also` is set, contains it. */
+static int wait_fc_line(const char *event, const char *path, const char *also,
+                        int timeout_ms) {
+  char needle[256];
+  int waited = 0;
+
+  snprintf(needle, sizeof(needle), "%s type=fail-closed path=\"%s\"", event,
+           path);
+  for (;;) {
+    const char *p = read_kernel_log();
+
+    while ((p = strstr(p, needle)) != NULL) {
+      const char *end = strchr(p, '\n');
+      const char *hit = also ? strstr(p, also) : p;
+
+      if (hit && (!end || hit < end))
+        return 1;
+      p += strlen(needle);
+    }
+    if (waited >= timeout_ms)
+      return 0;
+    usleep(50 * 1000);
+    waited += 50;
+  }
+}
+
+/* One fail-closed successor case: `first` runs with `mode`, execs `second`
+ * (after a failed exec of `bad`, if set) while its own work item is parked.
+ * The no-verdict of `first` and of `bad` must be logged as superseded and
+ * kill nothing; that of `second` must kill the process. Returns 1 if so. */
+static int run_fc_successor(const char *mode, const char *first,
+                            const char *second, const char *bad) {
+  static const char kill_ev[] = "event=detected action=kill";
+  static const char supp_ev[] = "event=suppressed action=none";
+  int ok = 1, dead = 0, waited, status = 0;
+  pid_t pid;
+
+  copy_file("/init", first);
+  copy_file("/init", second);
+  if (bad)
+    write_file(bad, "not an executable format\n");
+
+  pid = fork();
+  if (pid < 0)
+    die("fork fail-closed successor case");
+  if (pid == 0) {
+    char *const cargv[] = {(char *)first, (char *)mode, (char *)second,
+                           (char *)bad, NULL};
+
+    execv(first, cargv);
+    _exit(48);
+  }
+
+  /* Not reaped until the log has been read: the work items finish in any
+   * order, and one that finds the process gone logs nothing. */
+  for (waited = 0; waited < 15000; waited += 50) {
+    siginfo_t si;
+
+    memset(&si, 0, sizeof(si));
+    if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) != 0)
+      die("waitid(fail-closed successor)");
+    if (si.si_pid == pid) {
+      dead = 1;
+      break;
+    }
+    usleep(50 * 1000);
+  }
+
+  if (!wait_fc_line(supp_ev, first, "superseded=exec", 5000)) {
+    outmsg("QEMU_TEST: FAIL: %s: no superseded=exec suppression logged for "
+           "%s\n", mode, first);
+    ok = 0;
+  }
+  if (bad && !wait_fc_line(supp_ev, bad, "superseded=exec", 5000)) {
+    outmsg("QEMU_TEST: FAIL: %s: no superseded=exec suppression logged for "
+           "%s, whose exec failed\n", mode, bad);
+    ok = 0;
+  }
+  if (!wait_fc_line(kill_ev, second, NULL, 5000)) {
+    outmsg("QEMU_TEST: FAIL: %s: %s was not killed for its own missing "
+           "verdict\n", mode, second);
+    ok = 0;
+  }
+  if (wait_fc_line(kill_ev, first, NULL, 0) ||
+      (bad && wait_fc_line(kill_ev, bad, NULL, 0))) {
+    outmsg("QEMU_TEST: FAIL: %s: the process was killed for the missing "
+           "verdict of a file it no longer ran\n", mode);
+    ok = 0;
+  }
+
+  if (!dead)
+    kill(pid, SIGKILL);
+  if (waitpid(pid, &status, 0) != pid)
+    die("waitpid(fail-closed successor)");
+  if (!dead || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+    outmsg("QEMU_TEST: FAIL: %s: the process was not killed by av.ko "
+           "(exited by itself=%d status=0x%x)\n", mode, dead, status);
+    ok = 0;
+  }
+  if (!ok)
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+
+  unlink(first);
+  unlink(second);
+  if (bad)
+    unlink(bad);
+  return ok;
 }
 
 /* Case G's on_record hook: re-point /tmp/sd_ralias from /tmp/sd_real
@@ -1178,6 +1311,38 @@ int main(int argc, char *const argv[]) {
     if (unlink(argv[3]) != 0)
       _exit(45);
     sleep(5);
+    _exit(43);
+  }
+  /* Child halves of the fail-closed successor cases (#102 review), see
+   * run_fc_successor(). Each execs <path> --fc-linger straight away, while
+   * av.ko's work item for THIS exec is still parked by
+   * av_toctou_test_delay_ms; --fc-linger then waits to be killed by its
+   * own exec's no-verdict.
+   *   --fc-exec-next <path>         from the main thread
+   *   --fc-exec-bad <path> <bad>    the same, after a failed exec of <bad>
+   *   --fc-exec-thread <path>       from a second thread
+   * 47: the exec of <path> failed. 46: that of <bad> did not fail as it
+   * should. 45: no thread. 43: not killed. */
+  if (argc > 2 && !strcmp(argv[1], "--fc-exec-next"))
+    fc_exec_linger(argv[2]);
+  if (argc > 3 && !strcmp(argv[1], "--fc-exec-bad")) {
+    char *const bargv[] = {argv[3], NULL};
+
+    execv(argv[3], bargv);
+    if (errno != ENOEXEC)
+      _exit(46);
+    fc_exec_linger(argv[2]);
+  }
+  if (argc > 2 && !strcmp(argv[1], "--fc-exec-thread")) {
+    pthread_t th;
+
+    if (pthread_create(&th, NULL, fc_exec_linger, argv[2]) != 0)
+      _exit(45);
+    for (;;)
+      pause(); /* the thread's exec ends this one */
+  }
+  if (argc > 1 && !strcmp(argv[1], "--fc-linger")) {
+    sleep(10);
     _exit(43);
   }
   if (argc > 1 && !strcmp(argv[1], "--linger")) {
@@ -2530,6 +2695,44 @@ int main(int argc, char *const argv[]) {
            TOCTOU_SWAP_ATTEMPTS);
   }
   outmsg("QEMU_TEST: TOCTOU regression check passed\n");
+
+  /* ---- fail-closed must not kill a process's NEXT image ----
+   *
+   * With /proc/kernel_av_daemon_policy at fail-closed, an exec that gets
+   * no verdict (here: no avd is running yet, so every request ends
+   * -ENOTCONN) is killed - asynchronously, from av.ko's work item. If the
+   * process has exec'd another image by then, that image is not the one
+   * the missing verdict was about, and killing it is not what the policy
+   * asked for (it gets its own work item and its own verdict). av.ko
+   * records self_exec_id at the exec hook and skips a fail-closed kill
+   * once the task has exec'd again since.
+   *
+   * Three ways for the first image to reach the second: directly, after an
+   * exec that fails (which must not be taken for the one that succeeded),
+   * and from a non-leader thread (whose own pid does not survive its exec,
+   * so a kill aimed at it would miss and the second image would live). See
+   * run_fc_successor() for what each must show. */
+  {
+#define FC_SUCCESSOR_DELAY_MS 1000
+    int ok;
+
+    write_proc_str("/proc/kernel_av_daemon_policy", "fail-closed\n");
+    write_param_int(TOCTOU_DELAY_PARAM, FC_SUCCESSOR_DELAY_MS);
+    ok = run_fc_successor("--fc-exec-next", "/tmp/fc_first",
+                          "/tmp/fc_second", NULL);
+    ok &= run_fc_successor("--fc-exec-bad", "/tmp/fc_bad_first",
+                           "/tmp/fc_bad_second", "/tmp/fc_bad");
+    ok &= run_fc_successor("--fc-exec-thread", "/tmp/fc_thr_first",
+                           "/tmp/fc_thr_second", NULL);
+    write_param_int(TOCTOU_DELAY_PARAM, 0);
+    write_proc_str("/proc/kernel_av_daemon_policy", "fail-open\n");
+    if (!ok) {
+      poweroff_now();
+      return 1;
+    }
+    outmsg("QEMU_TEST: fail-closed successor-image check passed\n");
+#undef FC_SUCCESSOR_DELAY_MS
+  }
 
   /* ---- #48: the fanotify exec gate, end to end through avd itself ----
    *
