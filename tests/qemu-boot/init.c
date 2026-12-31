@@ -1031,20 +1031,30 @@ static int check_exited_cases(void) {
   if (mkdir("/tmp/gone", 0755) != 0 || mkdir("/tmp/gone/.ssh", 0700) != 0)
     die("mkdir(exited case)");
   write_file(eicar, EICAR);
-  /* Hold the verdict back until the process has been reaped. */
-  write_param_int(TOCTOU_DELAY_PARAM, 500);
-  pid = fork();
-  if (pid < 0)
-    die("fork(exited case)");
-  if (pid == 0) {
-    execl(eicar, eicar, (char *)NULL);
-    _exit(0); /* ENOEXEC: not a program, but av.ko has seen the exec */
+  /* The delay holds the verdict back while the process exits and is reaped,
+   * but does not guarantee that order: on a slow machine the verdict can still
+   * come first, and is then rightly logged as a kill. Only that is tried
+   * again, with a longer delay. */
+  for (i = 0; i < 3; i++) {
+    write_param_int(TOCTOU_DELAY_PARAM, 500 << i);
+    pid = fork();
+    if (pid < 0)
+      die("fork(exited case)");
+    if (pid == 0) {
+      execl(eicar, eicar, (char *)NULL);
+      _exit(0); /* ENOEXEC: not a program, but av.ko has seen the exec */
+    }
+    if (waitpid(pid, &status, 0) != pid)
+      die("waitpid(exited case)");
+    snprintf(needle, sizeof(needle), " pid=%d dev=", (int)pid);
+    if (!find_log_line(needle, line, sizeof(line)))
+      line[0] = '\0';
+    if (!strstr(line, "event=detected action=kill type=signature "))
+      break;
+    outmsg("QEMU_TEST: exited case (exec): the verdict came before the "
+           "process was reaped (delay %d ms)\n",
+           500 << i);
   }
-  if (waitpid(pid, &status, 0) != pid)
-    die("waitpid(exited case)");
-  snprintf(needle, sizeof(needle), " pid=%d dev=", (int)pid);
-  if (!find_log_line(needle, line, sizeof(line)))
-    line[0] = '\0';
   write_param_int(TOCTOU_DELAY_PARAM, 0);
   outmsg("QEMU_TEST: exited case (exec): status 0x%x, log: %s\n", status,
          line);
