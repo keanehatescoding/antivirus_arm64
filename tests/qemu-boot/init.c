@@ -1139,13 +1139,20 @@ static void *dead_leader_thread(void *arg) {
   _exit(44);
 }
 
+/* A filesystem of its own below the harmless chroot /tmp/rt, like a mounted
+ * disk image. Seen from its root, its files are in /boot; from anywhere
+ * else they are not. */
+#define IMG "/tmp/rt/mnt"
+
 /* Starts one case and returns the child's pid. The fixtures are remade each
  * time, by PID 1, which av.ko never kills. */
 static pid_t start_route_case(const struct route_case *c) {
   static const char *const files[] = {"/tmp/rt/.ssh/key", "/tmp/rt/plain",
                                       "/tmp/rt/plain2", "/tmp/rt/plain3",
                                       "/tmp/rt/plain4", "/tmp/rt/plain5",
-                                      "/tmp/rt/plain6", "/tmp/rt/.ssh/leased"};
+                                      "/tmp/rt/plain6", "/tmp/rt/.ssh/leased",
+                                      IMG "/boot/a", IMG "/boot/b",
+                                      IMG "/boot/c"};
   size_t i;
   pid_t pid;
 
@@ -1158,6 +1165,13 @@ static pid_t start_route_case(const struct route_case *c) {
       (symlink(".ssh/key", "/tmp/rt/keyalias") != 0 && errno != EEXIST))
     die("route case fixtures");
   write_file("/tmp/rt/coldname", "/tmp/rt/.ssh/key");
+  if (mkdir(IMG, 0755) == 0) {
+    if (mount("tmpfs", IMG, "tmpfs", 0, NULL) != 0 ||
+        mkdir(IMG "/boot", 0755) != 0)
+      die("route case image");
+  } else if (errno != EEXIST) {
+    die("route case image");
+  }
   for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
     write_file(files[i], "x");
 
@@ -2517,12 +2531,19 @@ int main(int argc, char *const argv[]) {
          0, 0, 0},
         {"control: unlink in a harmless chroot", R_SYSCALL, OP_UNLINK,
          "/plain3", 0, 0, "/tmp/rt", 0, 0, 0},
+        /* Sensitive only as seen from the root of the image's filesystem. */
+        {"control: unlink in a mounted image", R_SYSCALL, OP_UNLINK,
+         "/mnt/boot/a", 0, 0, "/tmp/rt", 0, 0, 0},
+        {"control: rename in a mounted image", R_SYSCALL, OP_RENAME,
+         "/mnt/boot/b", "/mnt/boot/b2", 0, "/tmp/rt", 0, 0, 0},
         {"control: unlink via .ssh/..", R_SYSCALL, OP_UNLINK,
          "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0, 0},
         {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,
          "/tmp/rt/.ssh/none", 0, 0, 0, -ENOENT, 0, 0},
         {"control: write", R_SYSCALL, OP_WRITE, "/tmp/rt/plain5", 0, 0, 0, 0,
          0, 0},
+        {"control: write in a mounted image", R_SYSCALL, OP_WRITE,
+         "/mnt/boot/c", 0, 0, "/tmp/rt", 0, 0, 0},
         {"control: write in a harmless chroot", R_SYSCALL, OP_WRITE,
          "/plain6", 0, 0, "/tmp/rt", 0, 0, 0},
         {"control: read of a sensitive file", R_SYSCALL, OP_READ, KEY, 0, 0, 0,

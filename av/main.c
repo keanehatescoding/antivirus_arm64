@@ -1827,7 +1827,8 @@ static bool av_task_is_chrooted(void) {
 /* By the time the worker looks from outside, the caller can have renamed
  * the directory it was chrooted into. So look above the chroot in the hook
  * too, as far as that is possible in atomic context: up to the root of the
- * file's own filesystem. If that name is sensitive, it replaces `path`
+ * file's own filesystem. That leaves out where it is mounted, so entries like
+ * /boot/ are left to the worker. If the name is sensitive, it replaces `path`
  * (`size` bytes). */
 static void av_look_above_chroot(const struct dentry *dentry, char *path,
                                  size_t size) {
@@ -1840,7 +1841,7 @@ static void av_look_above_chroot(const struct dentry *dentry, char *path,
   if (!buf)
     return;
   p = dentry_path_raw(dentry, buf, PATH_MAX);
-  if (!IS_ERR(p) && av_behavior_removal_is_flagged(p))
+  if (!IS_ERR(p) && av_behavior_unrooted_is_flagged(p))
     strscpy(path, p, size);
   kfree(buf);
 }

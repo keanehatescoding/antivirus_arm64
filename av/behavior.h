@@ -104,6 +104,10 @@ void av_behavior_check_open(pid_t pid, const char *path, const char *outside,
 /* True if removing `path` would be flagged: it matches the sensitive-path
  * list and is not on a pseudo-filesystem. Safe in atomic context. */
 bool av_behavior_removal_is_flagged(const char *path);
+/* The same for a path that starts at the root of some filesystem, wherever
+ * that is mounted: "/boot/x" may be /mnt/image/boot/x, so entries that match
+ * from the start of the path only are left out. */
+bool av_behavior_unrooted_is_flagged(const char *path);
 
 /* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
  * `path` (the absolute path of the entry the kernel resolved) is on the
