@@ -61,11 +61,13 @@ dmesg | tail -20
 sudo rmmod av
 ```
 
-Targets arm64 (aarch64) kernels 6.12+ only (the open hook resolves
-`__arm64_sys_openat` by name — see the wiki's **Kernel Module** page for why
-x86_64 isn't supported), built with `CONFIG_SECURITY_PATH=y`: deletes and
-renames are seen by kprobes on `security_path_unlink`, `security_path_rmdir`
-and `security_path_rename`, and the module refuses to build without them.
+Targets arm64 (aarch64) kernels 6.12+ only (see the wiki's **Kernel Module**
+page for why x86_64 isn't supported), built with `CONFIG_SECURITY_PATH=y`:
+deletes and renames are seen by kprobes on `security_path_unlink`,
+`security_path_rmdir` and `security_path_rename`, and the module refuses to
+build without them. Opens for writing are seen by kretprobes on `vfs_open`
+(`vfs_open_consume` from Linux 7.4) and `finish_open`, which need
+`CONFIG_KRETPROBES=y`, on by default wherever kprobes are.
 Distro kernels that ship AppArmor or Landlock have it. The exec hook needs
 nothing beyond `CONFIG_KPROBES=y`: at load time it binds to `bprm_execve`,
 the kernel's single caller of the binfmt search, and falls back to

@@ -436,15 +436,15 @@ jobs:
             exit 1
           fi
 
-          # Deleting or renaming a sensitive path must be killed whichever
-          # way the call enters the kernel (io_uring included) and however
-          # the path is spelled; ordinary removals must not be.
-          if ! grep -q "QEMU_TEST: unlink/rmdir/rename route check passed" \
+          # Writing, deleting or renaming a sensitive path must be killed
+          # whichever way the call enters the kernel (io_uring included)
+          # and however the path is spelled; ordinary calls must not be.
+          if ! grep -q "QEMU_TEST: open/unlink/rmdir/rename route check passed" \
                serial.log; then
-            echo "::error::init reported PASS but the unlink/rmdir/rename" \
-                 "route cases never printed their marker - they were" \
-                 "skipped or removed. A green run without them leaves" \
-                 "sensitive-path removal with no runtime coverage."
+            echo "::error::init reported PASS but the open/unlink/rmdir/" \
+                 "rename route cases never printed their marker - they" \
+                 "were skipped or removed. A green run without them" \
+                 "leaves sensitive-path writes and removals with no runtime coverage."
             exit 1
           fi
 

@@ -177,14 +177,10 @@ jobs:
           # is "2048 if 64BIT" - should already resolve correctly given
           # CONFIG_64BIT is unconditionally on for arm64, but pinning it
           # explicitly costs nothing and removes any dependence on that
-          # default actually being recomputed by olddefconfig. Left at
-          # a stricter value, av/main.c's
-          # normalize_abs_path() (a 128-entry pointer array, ~1032
-          # bytes of frame) trips -Wframe-larger-than= on every kernel
-          # version here even though it's well under what any real
-          # 64-bit kernel actually warns at - confirmed by building
-          # this matrix's kernel versions locally with tinyconfig
-          # (warns at the default 1024) vs pinned to 2048 (clean).
+          # default actually being recomputed by olddefconfig. A
+          # stricter value would warn about stack frames that are well
+          # under what any real 64-bit kernel warns at (it once did, for
+          # a function in av/main.c that has since been removed).
           # Pin it to the real-world default so build-av's -Werror
           # below reflects genuine warnings, not a tinyconfig artifact.
           ./scripts/config --set-val CONFIG_FRAME_WARN 2048

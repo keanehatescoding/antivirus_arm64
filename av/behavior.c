@@ -10,7 +10,7 @@
  * is a tgid, and correctly detecting "the whole process is gone" from
  * an exit hook means reasoning about thread-group-leader-vs-last-
  * thread teardown timing, which is exactly the kind of version-
- * fragile kernel API area main.c's openat/write() comment already
+ * fragile kernel API area main.c's open/write() comment already
  * avoids elsewhere. A sweep that checks liveness via
  * pid_task(find_vpid(pid), PIDTYPE_TGID) gets the same end state
  * (stale entries eventually reclaimed) without that fragility, and
@@ -1102,7 +1102,7 @@ static void protected_table_destroy(void) {
  * living in two separate arrays; path_is_sensitive() below walks the
  * table once and dispatches on kind.
  *
- * path_is_sensitive() is called from av_behavior_check_openat/_unlink/
+ * path_is_sensitive() is called from av_behavior_check_open/_unlink/
  * _rename OUTSIDE behavior_lock (see those callers above), so
  * sensitive_lock is an entirely independent lock - no nesting with
  * behavior_lock or protected_lock is possible, and none of the write-
@@ -1606,7 +1606,7 @@ static u32 pid_key(pid_t pid) { return (u32)pid; }
  * the table can never stay permanently full of untouchable entries,
  * because SOME entry is always the least-recently-touched one and
  * becomes evictable. A process actively triggering the checks that
- * record activity for it (openat/rename/exec - unlink is a read-only
+ * record activity for it (open/rename/exec - unlink is a read-only
  * find_entry() lookup and deliberately does not touch LRU order)
  * keeps refreshing its own last_touched and is never the eviction
  * target; only idle entries - the ones least likely to be mid-attack
@@ -1679,7 +1679,7 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
   if (e) {
     /* Hit: refresh LRU position here rather than inside find_entry(),
      * which stays free of writes - only the hooks that actually
-     * register activity for a pid (openat/rename/exec) should keep it
+     * register activity for a pid (open/rename/exec) should keep it
      * off the eviction block. */
     e->last_touched = jiffies;
     return e;
@@ -1712,7 +1712,7 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
  * "/etc/passwd.bak", "/etc/passwd.new", or any other .../etc/passwd*
  * path - not just the real file. Since this feeds a heuristic that
  * can get a process killed (path_is_sensitive() below, via
- * av_behavior_check_openat()/_unlink()/_rename()), a backup/staging
+ * av_behavior_check_open()/_unlink()/_rename()), a backup/staging
  * file with the real name as a prefix shouldn't count as touching
  * the sensitive path itself. Requires a '/' or end-of-string right
  * after the match - i.e. the matched segment has to be a complete
@@ -1891,7 +1891,7 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
  * have since exited. Runs from process context (workqueue), so it may
  * sleep - but it must NOT hold behavior_lock across the whole table:
  * that mutex is also taken by every detection hook
- * (av_behavior_check_openat()/_unlink()/_rename(),
+ * (av_behavior_check_open()/_unlink()/_rename(),
  * av_behavior_record_exec()), so one long sweep and all live detection
  * are mutually exclusive, for a hold time that scales with
  * tracked-process count - exactly what a fork-heavy workload inflates
@@ -2134,22 +2134,25 @@ void av_behavior_record_exec(pid_t pid, const char *path,
   mutex_unlock(&behavior_lock);
 }
 
-void av_behavior_check_openat(pid_t pid, const char *path, int flags,
-                              struct pid *target_pid) {
+void av_behavior_check_open(pid_t pid, const char *path, const char *outside,
+                            struct pid *target_pid) {
   struct av_behavior_entry *e;
-  bool sensitive;
-  bool rapid = false;
-
-  /* Read-only opens aren't interesting for either heuristic here. */
-  if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
-    return;
-
   /* Pseudo-filesystem/device paths never count toward either
    * heuristic - see the comment on excluded_path_prefixes for why. */
-  if (path_is_pseudo_fs(path))
-    return;
+  bool pseudo = path_is_pseudo_fs(path);
+  bool sensitive = !pseudo && path_is_sensitive(path);
+  bool rapid = false;
 
-  sensitive = path_is_sensitive(path);
+  /* As in av_behavior_check_rename(): the name seen from outside a chroot
+   * counts for this check only, not for the exclusions below. */
+  if (!sensitive && outside && !path_is_pseudo_fs(outside) &&
+      path_is_sensitive(outside)) {
+    kill_with_reason(target_pid, outside,
+                     "write-intent open of sensitive path");
+    return;
+  }
+  if (pseudo)
+    return;
 
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
@@ -2496,7 +2499,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
   }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
-   * heuristic - same reasoning as av_behavior_check_openat. Checked on
+   * heuristic - same reasoning as av_behavior_check_open. Checked on
    * BOTH ends: a rename touching /proc, /sys, or /dev on either side
    * isn't a meaningful signal for that heuristic. This only gates the
    * rapid-rename counter below, never the sensitive-path check above. */
@@ -2507,7 +2510,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
         !path_is_pseudo_fs(newpath) && !path_is_rapid_write_noise(oldpath) &&
         !path_is_rapid_write_noise(newpath)) {
       /* Same true-sliding-window + distinct-source-file dedup pattern
-       * as av_behavior_check_openat's write-open counter, just with
+       * as av_behavior_check_open's write-open counter, just with
        * its own independent ring-buffer fields - see the struct
        * comment. Trust and cache/journal-shaped-path exemptions are
        * identical too: they skip ONLY this volume-based signal, the
