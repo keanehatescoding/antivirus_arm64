@@ -1111,12 +1111,18 @@ static void protected_table_destroy(void) {
  * sensitive_lock is an entirely independent lock - no nesting with
  * behavior_lock or protected_lock is possible, and none of the write-
  * side paths (add/del/proc_write) touch either of those locks either.
+ *
+ * sensitive_lock serializes writers and the /proc listing. The path hooks
+ * in main.c match against the table from kprobe (atomic) context, where a
+ * mutex cannot be taken, so classify_path() reads it under RCU and
+ * entries are freed with kfree_rcu().
  */
 
 #define SENSITIVE_PATH_LEN PATH_MAX
 
 struct av_sensitive_entry {
   struct hlist_node node;
+  struct rcu_head rcu;
   int kind;
   char path[SENSITIVE_PATH_LEN];
 };
@@ -1188,7 +1194,7 @@ int av_behavior_sensitive_add(const char *path, int kind) {
       return -EEXIST;
     }
   }
-  hash_add(sensitive_table, &e->node, sensitive_key(e->path));
+  hash_add_rcu(sensitive_table, &e->node, sensitive_key(e->path));
   mutex_unlock(&sensitive_lock);
 
   return 0;
@@ -1202,8 +1208,8 @@ int av_behavior_sensitive_del(const char *path) {
   mutex_lock(&sensitive_lock);
   hash_for_each_possible(sensitive_table, e, node, sensitive_key(path)) {
     if (!strcmp(e->path, path)) {
-      hash_del(&e->node);
-      kfree(e);
+      hash_del_rcu(&e->node);
+      kfree_rcu(e, rcu);
       ret = 0;
       break;
     }
@@ -1447,8 +1453,8 @@ static void sensitive_table_destroy(void) {
 
   mutex_lock(&sensitive_lock);
   hash_for_each_safe(sensitive_table, bkt, tmp, e, node) {
-    hash_del(&e->node);
-    kfree(e);
+    hash_del_rcu(&e->node);
+    kfree_rcu(e, rcu);
   }
   mutex_unlock(&sensitive_lock);
 }
@@ -1807,14 +1813,38 @@ static enum av_path_class classify_path(const char *path) {
    * path CONTAINS or STARTS WITH. The highest class wins whatever the
    * order, so a path matching both a kill and a log-only entry
    * (/boot/x/.ssh/id) is a kill. */
-  mutex_lock(&sensitive_lock);
-  hash_for_each(sensitive_table, bkt, e, node) {
+  rcu_read_lock();
+  hash_for_each_rcu(sensitive_table, bkt, e, node) {
     cls = max(cls, sensitive_entry_class(path, e->path, e->kind));
     if (cls == AV_PATH_KILL)
       break;
   }
-  mutex_unlock(&sensitive_lock);
+  rcu_read_unlock();
   return cls;
+}
+
+enum av_path_class av_behavior_removal_class(const char *path) {
+  return path_is_pseudo_fs(path) ? AV_PATH_NORMAL : classify_path(path);
+}
+
+bool av_behavior_unrooted_is_flagged(const char *path) {
+  /* Same NULL-initializer workaround as hash_is_trusted() above. */
+  struct av_sensitive_entry *e = NULL;
+  bool flagged = false;
+  int bkt;
+
+  if (path_is_pseudo_fs(path))
+    return false;
+  rcu_read_lock();
+  hash_for_each_rcu(sensitive_table, bkt, e, node) {
+    if (e->kind == AV_SENSITIVE_KIND_SUBSTRING &&
+        path_has_bounded_substring(path, e->path)) {
+      flagged = true;
+      break;
+    }
+  }
+  rcu_read_unlock();
+  return flagged;
 }
 
 static const char *path_basename(const char *path) {
@@ -1854,7 +1884,8 @@ static bool is_extension_append_rename(const char *old_path,
 /* Shared kill-and-log helper - like main.c's av_kill(), duplicated here
  * rather than shared across modules to keep behavior.c self-contained.
  * Always writes one record: killed, suppressed by the PID-1 guard or the
- * protected list, or already gone.
+ * protected list, or already gone. Unlike av_kill() it signals the whole
+ * thread group, so a tgid target works even when its leader has exited.
  *
  * SAFETY NET: never target PID 1, full stop, regardless of what
  * triggered detection. Killing init can panic the kernel outright.
@@ -2558,9 +2589,13 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid) {
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside,
+                              struct pid *target_pid) {
   struct av_behavior_entry *e;
-  enum av_path_class cls;
+  const char *logged_old = oldpath;
+  const char *logged = newpath;
+  enum av_path_class cls, outside = AV_PATH_NORMAL;
   bool rapid = false;
 
   /* Sensitive-path check applies to either end - renaming FROM a
@@ -2574,6 +2609,21 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * happened to match /dev/ - the two paths are independent, and a
    * pseudo-fs match on one end says nothing about the other end. */
   cls = max(classify_path(oldpath), classify_path(newpath));
+
+  /* The names seen from outside a chroot count for this check only. The
+   * exclusions below must not see them: a chroot under a "/.cache/"
+   * directory would exempt every rename made inside it. */
+  if (old_outside)
+    outside = classify_path(old_outside);
+  if (new_outside)
+    outside = max(outside, classify_path(new_outside));
+  if (outside > cls) {
+    cls = outside;
+    if (old_outside)
+      logged_old = old_outside;
+    if (new_outside)
+      logged = new_outside;
+  }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
    * heuristic - same reasoning as av_behavior_check_openat. Checked on
@@ -2607,11 +2657,11 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
 
   /* A log-only path still counts toward the rename heuristic. */
   if (cls == AV_PATH_LOG)
-    log_sensitive(target_pid, oldpath, newpath,
+    log_sensitive(target_pid, logged_old, logged,
                   "rename involving sensitive path");
 
   if (cls == AV_PATH_KILL)
-    kill_with_reason(target_pid, newpath, "rename involving sensitive path");
+    kill_with_reason(target_pid, logged, "rename involving sensitive path");
   else if (rapid)
     kill_with_reason(
         target_pid, newpath,

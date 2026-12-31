@@ -30,8 +30,8 @@
  *     separate coreutils/busybox binary needed, we just re-exec
  *     ourselves.
  *   - argv[1] == "--self-unlink" / "--self-unlink-early" /
- *     "--self-rename" / "--self-move-unlink" / "--self-badexec-unlink":
- *     the child half of the self-delete cases, run from a copy of this
+ *     "--self-unlink-thread" / "--self-rename" / "--self-move-unlink" /
+ *     "--self-badexec-unlink": the child half of the self-delete cases, run from a copy of this
  *     binary - delete or replace a name, then linger (exit 43 if still
  *     alive). See the comments on each in main().
  *   - argv[1] == "--linger": write one byte to fd 3, then sleep and
@@ -44,6 +44,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/reboot.h>
+#include <mqueue.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -52,6 +53,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -61,6 +63,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+/* After <sys/mount.h>: it defines the MS_* flags as macros, which breaks
+ * the enum in older glibc versions of that header. */
+#include <linux/io_uring.h>
 
 #define EICAR                                                                \
   "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
@@ -446,8 +451,13 @@ static void run_and_wait(const char *path, const char *arg1,
  * mechanism `dmesg` uses - no /dev/kmsg or dmesg binary needed. */
 static char *read_kernel_log(void) {
   static char buf[65536];
-  int n = syscall(SYS_syslog, /* SYSLOG_ACTION_READ_ALL */ 3, buf,
-                  sizeof(buf) - 1);
+  int n;
+
+  /* av.ko logs a kill right after sending the signal, so the target can be
+   * reaped a moment before its line is there. */
+  usleep(50 * 1000);
+  n = syscall(SYS_syslog, /* SYSLOG_ACTION_READ_ALL */ 3, buf,
+              sizeof(buf) - 1);
   if (n < 0)
     die("syslog(SYSLOG_ACTION_READ_ALL)");
   buf[n] = '\0';
@@ -633,6 +643,19 @@ static void stop_avd(pid_t pid) {
 }
 
 /* ---- helpers for the self-delete correlation case ---- */
+
+static void *unlink_and_exit_thread(void *path) {
+  struct sched_param sp = {.sched_priority = 1};
+
+  /* Real-time, so that on a one-CPU guest av.ko's worker runs only once
+   * this thread is gone. */
+  if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+    _exit(44);
+  if (unlink(path) != 0)
+    _exit(45);
+  syscall(SYS_exit, 0); /* this thread only; _exit() ends the process */
+  return NULL;
+}
 
 /* Execs `exec_path` (a copy of /init) as `exec_path mode arg2 [arg3]`
  * (the --self-* child modes, see main()), lets it act once av.ko has
@@ -1002,9 +1025,8 @@ static int check_exited_cases(void) {
   char needle[160], line[1024];
   int i, status, gone = 0, failed = 0;
   pid_t pid;
-  /* On the stack, so resident in the child: av.ko cannot read a cold path
-   * string from its hook. */
-  char eicar[] = "/tmp/eicar_gone.com", key[] = "/tmp/gone/.ssh/key";
+  static const char eicar[] = "/tmp/eicar_gone.com";
+  static const char key[] = "/tmp/gone/.ssh/key";
 
   if (mkdir("/tmp/gone", 0755) != 0 || mkdir("/tmp/gone/.ssh", 0700) != 0)
     die("mkdir(exited case)");
@@ -1066,6 +1088,338 @@ static int check_exited_cases(void) {
   return failed;
 }
 
+/* ---- helpers for the unlink/rmdir/rename route cases ----
+ *
+ * av.ko must see a sensitive path removed or renamed whichever way the
+ * call enters the kernel. Its former probes on the __arm64_sys_* wrappers
+ * missed io_uring and 32-bit calls. (Only io_uring is exercised here: a
+ * 32-bit call needs a 32-bit binary and a CPU that still runs one.) Each
+ * case forks a child that makes one call; the exec machinery is not
+ * involved. */
+
+/* R_DEAD_LEADER: a plain call, made by a second thread once the thread group
+ * leader has exited and is a zombie. */
+enum route { R_SYSCALL, R_IO_URING, R_DEAD_LEADER };
+enum path_op { OP_UNLINK, OP_RMDIR, OP_RENAME };
+
+static long neg_errno(long ret) { return ret < 0 ? -errno : ret; }
+
+/* One io_uring request, with raw syscalls (no liburing here). Returns the
+ * request's result, or -EPROTO if the ring itself did not work. */
+static long uring_path_op(enum path_op op, int dfd, const char *a,
+                          const char *b) {
+  struct io_uring_params pr;
+  struct io_uring_sqe *sqe;
+  char *sq, *cq;
+  unsigned int *tail;
+  int fd;
+
+  memset(&pr, 0, sizeof(pr));
+  fd = (int)syscall(SYS_io_uring_setup, 1, &pr);
+  if (fd < 0)
+    return -EPROTO;
+  sq = mmap(NULL, pr.sq_off.array + pr.sq_entries * sizeof(unsigned int),
+            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+            IORING_OFF_SQ_RING);
+  cq = mmap(NULL, pr.cq_off.cqes + pr.cq_entries * sizeof(struct io_uring_cqe),
+            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+            IORING_OFF_CQ_RING);
+  sqe = mmap(NULL, pr.sq_entries * sizeof(*sqe), PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+  if (sq == MAP_FAILED || cq == MAP_FAILED || (void *)sqe == MAP_FAILED)
+    return -EPROTO;
+
+  memset(sqe, 0, sizeof(*sqe));
+  sqe->fd = dfd;
+  sqe->addr = (unsigned long)a;
+  if (op == OP_RENAME) {
+    sqe->opcode = IORING_OP_RENAMEAT;
+    sqe->len = (unsigned int)AT_FDCWD;
+    sqe->addr2 = (unsigned long)b;
+  } else {
+    sqe->opcode = IORING_OP_UNLINKAT;
+    sqe->unlink_flags = op == OP_RMDIR ? AT_REMOVEDIR : 0;
+  }
+  *(unsigned int *)(sq + pr.sq_off.array) = 0;
+  tail = (unsigned int *)(sq + pr.sq_off.tail);
+  __atomic_store_n(tail, *tail + 1, __ATOMIC_RELEASE);
+  if (syscall(SYS_io_uring_enter, fd, 1, 1, IORING_ENTER_GETEVENTS, NULL,
+              0) != 1)
+    return -EPROTO;
+  if (__atomic_load_n((unsigned int *)(cq + pr.cq_off.tail),
+                      __ATOMIC_ACQUIRE) == 0)
+    return -EPROTO;
+  return ((struct io_uring_cqe *)(cq + pr.cq_off.cqes))->res;
+}
+
+struct route_case {
+  const char *what;
+  enum route route;
+  enum path_op op;
+  const char *a;
+  const char *b;
+  const char *dir;        /* open this and pass `a` relative to it */
+  const char *chroot_dir; /* chroot here first */
+  long want;              /* the call's result: 0 or -errno */
+  int kill;               /* whether av.ko must kill the caller */
+  int hide;               /* then rename the .ssh it is chrooted into, before
+                           * av.ko's worker can look at it from outside */
+};
+
+static long do_route(const struct route_case *c) {
+  int dfd = AT_FDCWD;
+
+  if (c->hide) {
+    struct route_case inner = *c;
+    struct sched_param sp = {.sched_priority = 1};
+    int rt = open("/tmp/rt", O_RDONLY | O_DIRECTORY);
+    long ret;
+
+    /* Real-time, so that on a one-CPU guest the worker has to wait. */
+    if (rt < 0 || sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+      _exit(44);
+    inner.hide = 0;
+    ret = do_route(&inner);
+    if (syscall(SYS_renameat2, rt, ".ssh", rt, "other", RENAME_EXCHANGE) != 0)
+      _exit(44);
+    return ret;
+  }
+  if (c->chroot_dir && (chroot(c->chroot_dir) != 0 || chdir("/") != 0))
+    _exit(44);
+  if (c->dir) {
+    dfd = open(c->dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+      _exit(44);
+  }
+  if (c->route == R_IO_URING)
+    return uring_path_op(c->op, dfd, c->a, c->b);
+  /* syscall(), not the libc wrappers: which entry point is used is the
+   * whole point. arm64 has only the *at() forms. */
+  if (c->op == OP_RENAME)
+    return neg_errno(
+        syscall(SYS_renameat2, dfd, c->a, AT_FDCWD, c->b, 0));
+  return neg_errno(syscall(SYS_unlinkat, dfd, c->a,
+                           c->op == OP_RMDIR ? AT_REMOVEDIR : 0));
+}
+
+/* Blocks until av.ko's asynchronous kill arrives. No timeout here: the
+ * parent's wait_for_exit() has the only deadline, however slow the guest. */
+static void __attribute__((noreturn)) await_kill(void) {
+  for (;;)
+    pause();
+}
+
+/* The child's side of a case. Does not return. */
+static void __attribute__((noreturn)) run_route_case(
+    const struct route_case *c) {
+  if (do_route(c) != c->want)
+    _exit(45);
+  if (c->kill)
+    await_kill();
+  usleep(1500 * 1000); /* long enough for a wrong kill to land */
+  _exit(43);
+}
+
+static void *dead_leader_thread(void *arg) {
+  char path[64], buf[256];
+  int i;
+
+  snprintf(path, sizeof(path), "/proc/self/task/%d/stat", (int)getpid());
+  for (i = 0; i < 1000; i++) {
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+    const char *p;
+
+    if (fd >= 0)
+      close(fd);
+    buf[n > 0 ? n : 0] = '\0';
+    p = strrchr(buf, ')'); /* "pid (comm) state ..." */
+    if (p && p[1] == ' ' && p[2] == 'Z')
+      run_route_case(arg);
+    usleep(10 * 1000);
+  }
+  _exit(44);
+}
+
+/* A filesystem of its own below the harmless chroot /tmp/rt, like a mounted
+ * disk image. Seen from its root, its files are in /etc/sudoers.d; from
+ * anywhere else they are not. */
+#define IMG "/tmp/rt/mnt"
+
+/* Starts one case and returns the child's pid. The fixtures are remade each
+ * time, by PID 1, which av.ko never kills. */
+static pid_t start_route_case(const struct route_case *c) {
+  static const char *const files[] = {"/tmp/rt/.ssh/key", "/tmp/rt/.ssh/boot/x",
+                                      "/tmp/rt/plain", "/tmp/rt/plain2",
+                                      "/tmp/rt/plain3", "/tmp/rt/plain4",
+                                      IMG "/etc/sudoers.d/a",
+                                      IMG "/etc/sudoers.d/b"};
+  size_t i;
+  pid_t pid;
+
+  if ((mkdir("/tmp/rt", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh/boot", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh/dir", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/dir", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/other", 0755) != 0 && errno != EEXIST) ||
+      (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST))
+    die("route case fixtures");
+  if (mkdir(IMG, 0755) == 0) {
+    if (mount("tmpfs", IMG, "tmpfs", 0, NULL) != 0 ||
+        mkdir(IMG "/etc", 0755) != 0 ||
+        mkdir(IMG "/etc/sudoers.d", 0755) != 0)
+      die("route case image");
+  } else if (errno != EEXIST) {
+    die("route case image");
+  }
+  for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+    write_file(files[i], "x");
+
+  pid = fork();
+  if (pid < 0)
+    die("fork(route case)");
+  if (pid == 0) {
+    pthread_t t;
+
+    if (c->route != R_DEAD_LEADER)
+      run_route_case(c);
+    if (pthread_create(&t, NULL, dead_leader_thread, (void *)c) != 0)
+      _exit(44);
+    syscall(SYS_exit, 0); /* this thread only; _exit() is exit_group() */
+  }
+  return pid;
+}
+
+/* Waits for a case's child; returns nonzero (having said why) if the case
+ * failed. */
+static int finish_route_case(const struct route_case *c, pid_t pid) {
+  char needle[160], where[64] = "";
+  int code, sig, logged, killed;
+
+  /* On a timeout wait_for_exit() kills the child itself and reports that
+   * SIGKILL: a hung child must not pass for av.ko's kill. */
+  if (!wait_for_exit(pid, 15000, &code, &sig))
+    sig = 0;
+  killed = sig == SIGKILL;
+  /* The renaming in a `hide` case is sensitive too, so there the path (as
+   * seen from the root of the tmpfs on /tmp) tells the two kills apart. */
+  if (c->hide)
+    snprintf(where, sizeof(where), "path=\"/rt/.ssh%s\" ",
+             c->b ? c->b : c->a);
+  snprintf(needle, sizeof(needle), "%sreason=\"%s\" pid=%d\n", where,
+           c->op == OP_RENAME ? "rename involving sensitive path"
+                              : "deletion of sensitive path",
+           (int)pid);
+  logged = strstr(read_kernel_log(), needle) != NULL;
+  outmsg("QEMU_TEST: route case (%s) -> %s (exit=%d sig=%d)\n", c->what,
+         killed ? "killed" : "not killed", code, sig);
+  if (killed != c->kill || logged != c->kill || (!killed && code != 43)) {
+    outmsg("QEMU_TEST: FAIL: route case (%s): expected %s; kill line %s, "
+           "exit %d (43 = survived, 44 = setup broke, 45 = the call did not "
+           "return %ld)\n",
+           c->what, c->kill ? "a kill" : "no kill",
+           logged ? "logged" : "not logged", code, c->want);
+    return 1;
+  }
+  return 0;
+}
+
+/* A protected program must stay exempt when its leader has exited: the leader
+ * has no mm any more, so the lookup has to use another thread's. The child
+ * runs /init, so that is what gets protected here. */
+static int check_protected_dead_leader(void) {
+  static const struct route_case c = {
+      "control: protected program, leader exited", R_DEAD_LEADER, OP_UNLINK,
+      "/tmp/rt/.ssh/key", 0, 0, 0, 0, 0, 0};
+  char needle[96];
+  int failed;
+  pid_t pid;
+
+  write_file("/proc/kernel_av_protected", "add /init\n");
+  pid = start_route_case(&c);
+  failed = finish_route_case(&c, pid);
+  write_file("/proc/kernel_av_protected", "del /init\n");
+  snprintf(needle, sizeof(needle), "pid=%d protected_exe=\"/init\"", (int)pid);
+  if (!strstr(read_kernel_log(), needle)) {
+    outmsg("QEMU_TEST: FAIL: no suppressed kill logged for the protected "
+           "program whose leader exited\n");
+    failed = 1;
+  }
+  return failed;
+}
+
+/* mq_unlink() reaches security_inode_unlink() without security_path_unlink().
+ * Before the first real unlink, that must not make av.ko report the path hook
+ * as dead. Run right after the module is loaded; returns nonzero on failure. */
+static int check_no_false_dead_hook(void) {
+  /* As small as possible: av.ko's open hook can keep a queue alive for a
+   * moment, and a few default-sized ones reach RLIMIT_MSGQUEUE. */
+  struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
+  int i;
+
+  for (i = 0; i < 40; i++) {
+    long fd = syscall(SYS_mq_open, "avq", O_CREAT | O_RDWR, 0600, &attr);
+
+    if (fd < 0)
+      die("mq_open (CONFIG_POSIX_MQUEUE)");
+    close((int)fd);
+    if (syscall(SYS_mq_unlink, "avq") != 0)
+      die("mq_unlink");
+  }
+  if (strstr(read_kernel_log(), "never fires")) {
+    outmsg("QEMU_TEST: FAIL: mq_unlink() alone made av.ko report a path hook "
+           "as dead\n");
+    return 1;
+  }
+  return 0;
+}
+
+/* An extension-append rename burst from a chroot whose root lies under a
+ * "/.cache/" directory. Cache paths are exempt from the burst counter, but
+ * the caller's own names have no such part, so it must be killed. */
+static int check_chroot_rename_burst(void) {
+#define BURST_ROOT "/tmp/.cache/rootfs"
+  enum { BURST = 150 };
+  char from[64], to[64], needle[128];
+  int i, code, sig;
+  pid_t pid;
+
+  if ((mkdir("/tmp/.cache", 0755) != 0 && errno != EEXIST) ||
+      (mkdir(BURST_ROOT, 0755) != 0 && errno != EEXIST))
+    die("mkdir " BURST_ROOT);
+  for (i = 0; i < BURST; i++) {
+    snprintf(from, sizeof(from), BURST_ROOT "/f%d", i);
+    write_file(from, "x");
+  }
+  pid = fork();
+  if (pid < 0)
+    die("fork(rename burst)");
+  if (pid == 0) {
+    if (chroot(BURST_ROOT) != 0 || chdir("/") != 0)
+      _exit(44);
+    for (i = 0; i < BURST; i++) {
+      snprintf(from, sizeof(from), "/f%d", i);
+      snprintf(to, sizeof(to), "/f%d.crypt", i);
+      if (rename(from, to) != 0)
+        _exit(45);
+    }
+    await_kill();
+  }
+  if (!wait_for_exit(pid, 15000, &code, &sig))
+    sig = 0; /* timed out: not av.ko's kill */
+  snprintf(needle, sizeof(needle), "encryption pass)\" pid=%d\n", (int)pid);
+  outmsg("QEMU_TEST: chroot rename burst -> exit=%d sig=%d\n", code, sig);
+  if (sig != SIGKILL || !strstr(read_kernel_log(), needle)) {
+    outmsg("QEMU_TEST: FAIL: rename burst in a chroot under /.cache/ was not "
+           "killed, or not for the burst (44 = setup broke, 45 = a "
+           "rename failed)\n");
+    return 1;
+  }
+  return 0;
+#undef BURST_ROOT
+}
+
 int main(int argc, char *const argv[]) {
   if (argc > 1 && !strcmp(argv[1], "--clean-marker")) {
     _exit(42);
@@ -1100,6 +1454,19 @@ int main(int argc, char *const argv[]) {
     if (unlink(argv[2]) != 0)
       _exit(45);
     if (read(3, &c, 1) != 1)
+      _exit(44);
+    sleep(5);
+    _exit(43);
+  }
+  /* --self-unlink-thread <path>: a second thread does unlink(path) and
+   * exits at once; the rest of the process lives on. */
+  if (argc > 2 && !strcmp(argv[1], "--self-unlink-thread")) {
+    pthread_t t;
+    char c;
+
+    if (read(3, &c, 1) != 1)
+      _exit(44);
+    if (pthread_create(&t, NULL, unlink_and_exit_thread, argv[2]) != 0)
       _exit(44);
     sleep(5);
     _exit(43);
@@ -1249,6 +1616,11 @@ int main(int argc, char *const argv[]) {
     free(image);
   }
   outmsg("QEMU_TEST: av.ko loaded\n");
+
+  if (check_no_false_dead_hook()) {
+    poweroff_now();
+    return 1;
+  }
 
   /* ---- clean-file check: exec ourselves with --clean-marker, must
    * exit(42) normally, not be killed ---- */
@@ -1452,6 +1824,9 @@ int main(int argc, char *const argv[]) {
          "--self-badexec-unlink", "/tmp/sd_real/q_bad", "/tmp/sd_real/q",
          "self-deleting binary", NULL,
          "failed execve() of another file, then unlink own image"},
+        {"thr", "/tmp/sd_real/thr", "/tmp/sd_real/thr", NULL,
+         "--self-unlink-thread", "/tmp/sd_real/thr", NULL,
+         "self-deleting binary", NULL, "unlink by a thread that then exits"},
     };
     /* Filesystem effects the kill reason alone does not prove: a reason
      * shows a hook reported a match, not that the operation went
@@ -2122,6 +2497,93 @@ int main(int argc, char *const argv[]) {
   }
   /* Fixed marker for qemu-boot-test.yml - see the cold-pathname one. */
   outmsg("QEMU_TEST: self-delete correlation check passed\n");
+
+  {
+#define KEY "/tmp/rt/.ssh/key"
+#define SDIR "/tmp/rt/.ssh/dir"
+#define OUT "/tmp/rt/moved"
+    static const struct route_case cases[] = {
+        {"unlinkat", R_SYSCALL, OP_UNLINK, KEY, 0, 0, 0, 0, 1, 0},
+        {"unlinkat AT_REMOVEDIR", R_SYSCALL, OP_RMDIR, SDIR, 0, 0, 0, 0, 1, 0},
+        {"renameat2 out", R_SYSCALL, OP_RENAME, KEY, OUT, 0, 0, 0, 1, 0},
+        {"renameat2 in", R_SYSCALL, OP_RENAME, "/tmp/rt/plain", KEY, 0, 0, 0, 1, 0},
+        {"io_uring unlink", R_IO_URING, OP_UNLINK, KEY, 0, 0, 0, 0, 1, 0},
+        {"io_uring rmdir", R_IO_URING, OP_RMDIR, SDIR, 0, 0, 0, 0, 1, 0},
+        {"io_uring rename", R_IO_URING, OP_RENAME, KEY, OUT, 0, 0, 0, 1, 0},
+        /* The path spelled so that the string alone does not show it. */
+        {"unlinkat, bare name in a dirfd", R_SYSCALL, OP_UNLINK, "key", 0,
+         "/tmp/rt/.ssh", 0, 0, 1, 0},
+        {"unlink through a symlinked directory", R_SYSCALL, OP_UNLINK,
+         "/tmp/rt/alias/key", 0, 0, 0, 0, 1, 0},
+        {"unlink inside a chroot", R_SYSCALL, OP_UNLINK, "/key", 0, 0,
+         "/tmp/rt/.ssh", 0, 1, 0},
+        {"rename inside a chroot", R_SYSCALL, OP_RENAME, "/key", "/key2", 0,
+         "/tmp/rt/.ssh", 0, 1, 0},
+        /* Only logged by the name inside, a kill by the one outside. */
+        {"unlink of /boot/x inside a chroot", R_SYSCALL, OP_UNLINK, "/boot/x",
+         0, 0, "/tmp/rt/.ssh", 0, 1, 0},
+        {"rename of /boot/x inside a chroot", R_SYSCALL, OP_RENAME, "/boot/x",
+         "/boot/y", 0, "/tmp/rt/.ssh", 0, 1, 0},
+        {"unlink of /boot/x inside a chroot, then renamed", R_SYSCALL,
+         OP_UNLINK, "/boot/x", 0, 0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"rename of /boot/x inside a chroot, then renamed", R_SYSCALL,
+         OP_RENAME, "/boot/x", "/boot/y", 0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"unlink inside a chroot, then renamed", R_SYSCALL, OP_UNLINK, "/key",
+         0, 0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"rename inside a chroot, then renamed", R_SYSCALL, OP_RENAME, "/key",
+         "/key2", 0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"unlinkat, leader exited", R_DEAD_LEADER, OP_UNLINK, KEY, 0, 0, 0, 0,
+         1, 0},
+        /* And what must be left alone. These run side by side, each on a
+         * file of its own, since every one of them sits out its full wait. */
+        {"control: unlink", R_SYSCALL, OP_UNLINK, "/tmp/rt/plain", 0, 0, 0, 0,
+         0, 0},
+        {"control: rmdir", R_SYSCALL, OP_RMDIR, "/tmp/rt/dir", 0, 0, 0, 0, 0, 0},
+        {"control: rename", R_SYSCALL, OP_RENAME, "/tmp/rt/plain2", OUT, 0, 0,
+         0, 0, 0},
+        {"control: unlink in a harmless chroot", R_SYSCALL, OP_UNLINK,
+         "/plain3", 0, 0, "/tmp/rt", 0, 0, 0},
+        /* Sensitive only as seen from the root of the image's filesystem. */
+        {"control: unlink in a mounted image", R_SYSCALL, OP_UNLINK,
+         "/mnt/etc/sudoers.d/a", 0, 0, "/tmp/rt", 0, 0, 0},
+        {"control: rename in a mounted image", R_SYSCALL, OP_RENAME,
+         "/mnt/etc/sudoers.d/b", "/mnt/etc/sudoers.d/b2", 0, "/tmp/rt", 0, 0,
+         0},
+        {"control: unlink via .ssh/..", R_SYSCALL, OP_UNLINK,
+         "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0, 0},
+        {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,
+         "/tmp/rt/.ssh/none", 0, 0, 0, -ENOENT, 0, 0},
+    };
+#undef KEY
+#undef SDIR
+#undef OUT
+    const size_t n = sizeof(cases) / sizeof(cases[0]);
+    pid_t controls[sizeof(cases) / sizeof(cases[0])];
+    size_t i;
+    int failed = 0;
+
+    for (i = 0; i < n; i++) {
+      pid_t child = start_route_case(&cases[i]);
+
+      if (cases[i].kill)
+        failed |= finish_route_case(&cases[i], child);
+      else
+        controls[i] = child;
+    }
+    for (i = 0; i < n; i++) {
+      if (!cases[i].kill)
+        failed |= finish_route_case(&cases[i], controls[i]);
+    }
+    failed |= check_protected_dead_leader();
+    failed |= check_chroot_rename_burst();
+    if (failed) {
+      outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+      poweroff_now();
+      return 1;
+    }
+  }
+  /* Fixed marker for qemu-boot-test.yml - see the cold-pathname one. */
+  outmsg("QEMU_TEST: unlink/rmdir/rename route check passed\n");
 
   /* ---- Sensitive paths that are logged, not killed ----
    *

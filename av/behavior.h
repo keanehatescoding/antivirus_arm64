@@ -100,11 +100,11 @@ void av_behavior_record_exec(pid_t pid, const char *path,
 void av_behavior_check_openat(pid_t pid, const char *path, int flags,
                                struct pid *target_pid);
 
-/* Called from the unlink/unlinkat work handler. Kills target_pid if
- * `path` (the normalized absolute target) is on the sensitive-path
- * list, or only logs it, depending on enum av_path_class below. Trust
- * status does NOT exempt this check. The self-delete heuristic is not
- * here: it is decided on the resolved dentry, see
+/* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
+ * `path` (the absolute path of the entry the kernel resolved) is on the
+ * sensitive-path list, or only logs it, depending on enum av_path_class
+ * below. Trust status does NOT exempt this check. The self-delete
+ * heuristic is not here: it is decided on the resolved dentry, see
  * av_behavior_exec_ident_match(). */
 void av_behavior_check_unlink(const char *path, struct pid *target_pid);
 
@@ -135,7 +135,7 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
                                     char *path, size_t path_len,
                                     bool overwrite, struct pid *target_pid);
 
-/* Called from the rename/renameat/renameat2 work handler. Flags a
+/* Called from the rename path-hook work handler. Flags a
  * burst of "extension-append" renames (oldpath's basename with a
  * non-empty ".something" suffix tacked on - e.g. document.docx ->
  * document.docx.crypt) within a short window against DISTINCT source
@@ -145,9 +145,13 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
  * flags a rename involving a sensitive path on either end. Same
  * trust exemption as av_behavior_check_openat: trust skips the
  * volume-based signal only, never the sensitive-path check. `pid` is
- * the tgid - see the note above. */
+ * the tgid - see the note above.
+ * `old_outside`/`new_outside` are the same names as seen from outside the
+ * caller's chroot(), or NULL; they are used for the sensitive-path check
+ * only. */
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                               const char *newpath, struct pid *target_pid);
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside, struct pid *target_pid);
 
 /* Trusted-binary-hash management, mirroring sigtable.c's pattern.
  * Returns 0 on success, negative errno on failure (-EINVAL for a
@@ -225,6 +229,16 @@ enum av_path_class {
   AV_PATH_LOG,  /* logged with action=log, the process goes on */
   AV_PATH_KILL, /* logged and the process is killed */
 };
+
+/* What removing `path` leads to, as av_behavior_check_unlink() decides it:
+ * paths on a pseudo-filesystem are always AV_PATH_NORMAL. Safe in atomic
+ * context. */
+enum av_path_class av_behavior_removal_class(const char *path);
+/* True if `path` matches an entry that kills wherever a filesystem is mounted,
+ * i.e. an AV_SENSITIVE_KIND_SUBSTRING one. For a path that starts at the root
+ * of some filesystem: "/etc/passwd" may be /mnt/image/etc/passwd there, so the
+ * other kinds say nothing about it. Safe in atomic context. */
+bool av_behavior_unrooted_is_flagged(const char *path);
 
 int av_behavior_sensitive_add(const char *path, int kind);
 int av_behavior_sensitive_del(const char *path);

@@ -11,9 +11,8 @@ they have different lifecycles:
 
 The kernel module is **arm64 only** — its behavioral hooks resolve
 `__arm64_sys_*` syscall symbols by name and it will not build or load on
-x86_64 (see `SECURITY.md`). It needs no kernel config beyond
-`CONFIG_KPROBES=y` — the exec hook probes `bprm_execve`, or
-`security_bprm_check` as a fallback. The userspace pieces are
+x86_64 (see `SECURITY.md`). It needs a kernel with `CONFIG_KPROBES=y` and
+`CONFIG_SECURITY_PATH=y` (set wherever AppArmor or Landlock is). The userspace pieces are
 arch-independent.
 
 ## Which directory for which distro
