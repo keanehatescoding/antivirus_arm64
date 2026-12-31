@@ -30,8 +30,8 @@
  *     separate coreutils/busybox binary needed, we just re-exec
  *     ourselves.
  *   - argv[1] == "--self-unlink" / "--self-unlink-early" /
- *     "--self-rename" / "--self-move-unlink" / "--self-badexec-unlink":
- *     the child half of the self-delete cases, run from a copy of this
+ *     "--self-unlink-thread" / "--self-rename" / "--self-move-unlink" /
+ *     "--self-badexec-unlink": the child half of the self-delete cases, run from a copy of this
  *     binary - delete or replace a name, then linger (exit 43 if still
  *     alive). See the comments on each in main().
  *   - argv[1] == "--linger": write one byte to fd 3, then sleep and
@@ -643,6 +643,19 @@ static void stop_avd(pid_t pid) {
 }
 
 /* ---- helpers for the self-delete correlation case ---- */
+
+static void *unlink_and_exit_thread(void *path) {
+  struct sched_param sp = {.sched_priority = 1};
+
+  /* Real-time, so that on a one-CPU guest av.ko's worker runs only once
+   * this thread is gone. */
+  if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+    _exit(44);
+  if (unlink(path) != 0)
+    _exit(45);
+  syscall(SYS_exit, 0); /* this thread only; _exit() ends the process */
+  return NULL;
+}
 
 /* Execs `exec_path` (a copy of /init) as `exec_path mode arg2 [arg3]`
  * (the --self-* child modes, see main()), lets it act once av.ko has
@@ -1273,6 +1286,19 @@ int main(int argc, char *const argv[]) {
     sleep(5);
     _exit(43);
   }
+  /* --self-unlink-thread <path>: a second thread does unlink(path) and
+   * exits at once; the rest of the process lives on. */
+  if (argc > 2 && !strcmp(argv[1], "--self-unlink-thread")) {
+    pthread_t t;
+    char c;
+
+    if (read(3, &c, 1) != 1)
+      _exit(44);
+    if (pthread_create(&t, NULL, unlink_and_exit_thread, argv[2]) != 0)
+      _exit(44);
+    sleep(5);
+    _exit(43);
+  }
   /* --self-rename <from> <to>: rename(from, to), replacing <to>. */
   if (argc > 3 && !strcmp(argv[1], "--self-rename")) {
     char c;
@@ -1626,6 +1652,9 @@ int main(int argc, char *const argv[]) {
          "--self-badexec-unlink", "/tmp/sd_real/q_bad", "/tmp/sd_real/q",
          "self-deleting binary", NULL,
          "failed execve() of another file, then unlink own image"},
+        {"thr", "/tmp/sd_real/thr", "/tmp/sd_real/thr", NULL,
+         "--self-unlink-thread", "/tmp/sd_real/thr", NULL,
+         "self-deleting binary", NULL, "unlink by a thread that then exits"},
     };
     /* Filesystem effects the kill reason alone does not prove: a reason
      * shows a hook reported a match, not that the operation went

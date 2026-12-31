@@ -1870,7 +1870,8 @@ static void schedule_selfdel_work(struct dentry *dentry, bool overwrite) {
   sw->cookie = dentry;
   sw->overwrite = overwrite;
   sw->tgid = task_tgid_nr(current);
-  sw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  /* The group: the thread that did it may exit straight after. */
+  sw->target_pid = get_pid(task_tgid(current));
   INIT_WORK(&sw->work, av_selfdel_work_fn);
   queue_work(av_wq, &sw->work);
 }
