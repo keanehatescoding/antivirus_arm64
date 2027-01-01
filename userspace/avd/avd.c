@@ -5991,8 +5991,14 @@ static int fanexec_init(void) {
 
   /* FAN_CLASS_CONTENT, not a non-existent FAN_CLASS_PERM: permission
    * events need a content class. FAN_CLASS_NOTIF can watch execs but
-   * can never deny one. */
-  fanexec_fd = fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC,
+   * can never deny one.
+   *
+   * FAN_NONBLOCK because all responders poll() this one fd: a single
+   * event wakes every idle one, the first read() takes it, and without
+   * the flag the others would block in read() until the next exec -
+   * deaf to shutting_down, so fanexec_stop() would wait for them
+   * forever. With it they get EAGAIN and poll again. */
+  fanexec_fd = fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK,
                              O_RDONLY | O_LARGEFILE | O_CLOEXEC);
   if (fanexec_fd < 0) {
     fprintf(stderr, "avd: fanotify_init failed: %s\n", strerror(errno));

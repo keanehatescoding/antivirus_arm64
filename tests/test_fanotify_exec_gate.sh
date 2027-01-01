@@ -386,6 +386,14 @@ else
     else
         fail "fanotify_init() is not using FAN_CLASS_CONTENT - it cannot deny"
     fi
+    # Every responder polls the one fd, so an event wakes all idle ones and
+    # only one reads it. Blocking, the rest sit in read() until the next
+    # exec and avd cannot stop.
+    if grep -q 'fanotify_init(.*FAN_NONBLOCK' <<<"$INIT_BODY"; then
+        pass "fanotify_init() is non-blocking: no responder is stuck at shutdown"
+    else
+        fail "fanotify_init() lacks FAN_NONBLOCK - an idle responder can block in read() and avd then never stops"
+    fi
     if grep -q 'FAN_CLASS_NOTIF' <<<"$INIT_BODY"; then
         fail "fanotify_init() uses FAN_CLASS_NOTIF, which can only observe"
     else
