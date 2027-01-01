@@ -645,7 +645,8 @@ static char *drain_pipe(int fd) {
 #define HARDENED_AVD_CAPS 0x8103fULL
 
 /* 1 if every thread of `pid` has CapEff, CapPrm and CapBnd equal to
- * `want`, no inheritable/ambient capabilities and NoNewPrivs set. On 0,
+ * `want`, no inheritable/ambient capabilities, NoNewPrivs set and a seccomp
+ * filter (daemon_filter.h's, which goes on right after). On 0,
  * `why` names the first thread and field that did not match. */
 static int avd_threads_reduced(pid_t pid, unsigned long long want, char *why,
                                size_t n) {
@@ -662,9 +663,10 @@ static int avd_threads_reduced(pid_t pid, unsigned long long want, char *why,
   }
   while (ok && (e = readdir(d))) {
     static const char *const keys[] = {"CapEff", "CapPrm", "CapBnd",
-                                       "CapInh", "CapAmb", "NoNewPrivs"};
+                                       "CapInh", "CapAmb", "NoNewPrivs",
+                                       "Seccomp"};
     char sp[96], line[256];
-    unsigned long long v[6];
+    unsigned long long v[7];
     int have = 0;
     FILE *f;
 
@@ -676,17 +678,17 @@ static int avd_threads_reduced(pid_t pid, unsigned long long want, char *why,
     if (!f)
       continue; /* the thread just exited */
     while (fgets(line, sizeof(line), f))
-      for (int k = 0; k < 6; k++) {
+      for (int k = 0; k < 7; k++) {
         size_t kl = strlen(keys[k]);
 
         if (!strncmp(line, keys[k], kl) && line[kl] == ':') {
-          v[k] = strtoull(line + kl + 1, NULL, k == 5 ? 10 : 16);
+          v[k] = strtoull(line + kl + 1, NULL, k >= 5 ? 10 : 16);
           have |= 1 << k;
         }
       }
     fclose(f);
-    if (have != 0x3f) {
-      snprintf(why, n, "task %.16s: status lacks a capability field", e->d_name);
+    if (have != 0x7f) {
+      snprintf(why, n, "task %.16s: status lacks a field", e->d_name);
       ok = 0;
     } else if (v[0] != want || v[1] != want || v[2] != want) {
       snprintf(why, n, "task %.16s: CapEff=%llx CapPrm=%llx CapBnd=%llx, want %llx",
@@ -698,6 +700,9 @@ static int avd_threads_reduced(pid_t pid, unsigned long long want, char *why,
       ok = 0;
     } else if (v[5] != 1) {
       snprintf(why, n, "task %.16s: NoNewPrivs=%llu, want 1", e->d_name, v[5]);
+      ok = 0;
+    } else if (v[6] != 2) {
+      snprintf(why, n, "task %.16s: Seccomp=%llu, want 2", e->d_name, v[6]);
       ok = 0;
     }
   }
@@ -4468,7 +4473,8 @@ int main(int argc, char *const argv[]) {
      * hardened worker - that verdict is a GENL_ADMIN_PERM send, which
      * needs the kept CAP_NET_ADMIN on the sending thread. A capability
      * avd needs but no longer has shows up here as a missing denial or
-     * kill. */
+     * kill, and a system call its filter (daemon_filter.h) lacks as an avd
+     * killed by SIGSYS. */
     {
       const char *h_gate = "/tmp/hard_gate_malicious";
       /* On the rootfs, not the marked /tmp: only av.ko's netlink path
@@ -4571,8 +4577,8 @@ int main(int argc, char *const argv[]) {
           nanosleep(&ts, NULL);
       }
       if (!h_reduced) {
-        outmsg("QEMU_TEST: FAIL: hardened avd still has a thread with more "
-               "than its kept capabilities: %s\n",
+        outmsg("QEMU_TEST: FAIL: hardened avd has a thread that is not "
+               "fully reduced: %s\n",
                h_why);
         stop_avd(h_pid);
         outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
@@ -4580,7 +4586,7 @@ int main(int argc, char *const argv[]) {
         return 1;
       }
       outmsg("QEMU_TEST: hardened avd: every thread holds only %llx, with "
-             "NoNewPrivs\n",
+             "NoNewPrivs and a seccomp filter\n",
              HARDENED_AVD_CAPS);
 
       /* av.ko's netlink path: the kill comes from avd's verdict. The
@@ -4629,7 +4635,8 @@ int main(int argc, char *const argv[]) {
       if (!wait_for_exit(h_pid, 15000, &h_code, &h_sig) || h_sig ||
           h_code != 0) {
         outmsg("QEMU_TEST: FAIL: hardened avd did not shut down cleanly "
-               "(code=%d sig=%d) - its shutdown path lacks a capability\n",
+               "(code=%d sig=%d) - its shutdown path lacks a capability or a "
+               "system call (sig=31)\n",
                h_code, h_sig);
         outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", drain_pipe(h_pipe[0]));
         poweroff_now();
@@ -4640,6 +4647,13 @@ int main(int argc, char *const argv[]) {
       if (!strstr(h_out, "capabilities reduced to 0x8103f")) {
         outmsg("QEMU_TEST: FAIL: hardened avd never logged its capability "
                "reduction\n");
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", h_out);
+        poweroff_now();
+        return 1;
+      }
+      if (!strstr(h_out, "system call filter on in the daemon (enforcing)")) {
+        outmsg("QEMU_TEST: FAIL: hardened avd never logged its system call "
+               "filter\n");
         outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", h_out);
         poweroff_now();
         return 1;

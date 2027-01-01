@@ -3,7 +3,7 @@
 # tests/test_scanproc_harden.sh - the scan-worker hardening (#102,
 # userspace/avd/scanproc_harden.h and its use in avd.c).
 #
-# Three layers, all against the real kernel, nothing mocked:
+# Five layers, all against the real kernel, nothing mocked:
 #   1. the hardening sequence + seccomp filter in a forked child: what a
 #      hardened process can still do works, and each thing it must not be
 #      able to do (open a file, open a socket, exec, kill, a SHARED anonymous
@@ -17,6 +17,8 @@
 #      and the whole YARA path work under the filter. Hardening with
 #      AVD_SCAN_PROCS=0 is refused at startup, and with no worker alive a
 #      hardened daemon reports no verdict instead of scanning in-process
+#   4. the daemon's own capabilities (daemon_caps.h), on real threads
+#   5. the daemon's own system call filter: tests/test_daemon_filter.sh
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -1232,6 +1234,11 @@ if [ -n "${FAN_LINE:-}" ] && [ -n "${DROP_LINE:-}" ] && [ "$FAN_LINE" -lt "$DROP
 else
     fail "main() does not call dc_apply(DC_KEEP) after fanexec_init()"
 fi
+
+# ---------------------------------------------------------------- layer 5
+# The daemon's own system call filter (daemon_filter.h), in a script of its
+# own because most of it needs neither root nor avd's libraries.
+"$REPO_ROOT/tests/test_daemon_filter.sh" || fail "test_daemon_filter.sh failed"
 
 echo
 if [ "$FAIL" -eq 0 ]; then
