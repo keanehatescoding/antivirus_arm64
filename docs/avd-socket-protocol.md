@@ -118,6 +118,9 @@ as looked up when the restore started. If someone moves or replaces that
 directory before the restore is done, the file is in the moved one, not at the
 original path. A move that has started is not called off, so on a stalled
 filesystem it can still finish after the client gave up waiting.
+Meanwhile a scan that finds the same file malicious still reports it, but waits
+only briefly for the restore and then leaves the file unquarantined, and avd
+logs that.
 
 If the reply is `ERR file was moved back to its original path, but setting its
 mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
@@ -142,7 +145,9 @@ After an `OK`, check the owner and mode in these cases:
   (avd's own user) that is unchanged since the scan (same SHA-256) and that no
   process still has open for writing. Otherwise, or if the scan recorded no
   SHA-256 (as for files over 256 MiB), the file is restored without them and
-  avd logs why. If it passes that check but is touched before it is moved, the
+  avd logs why. The same goes for a quarantine directory on overlayfs (as in
+  many containers), where a process that still has the file mapped for writing
+  cannot be detected. If it passes that check but is touched before it is moved, the
   reply is `ERR the quarantined file changed while it was being checked - it is
   still quarantined, try again`.
 - **Files with several hard links.** Links to one file share its owner and

@@ -101,11 +101,13 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/vfs.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <linux/magic.h>
 #include <netlink/genl/ctrl.h>
 #include <netlink/genl/genl.h>
 #include <netlink/netlink.h>
@@ -494,10 +496,12 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  * hash or a path lookup: the destination directory is opened beforehand, so
  * an unresponsive mount there cannot hold up a scan. The rename then either
  * stays on the quarantine directory's own mount or fails at once. The long
- * wait falls on the restore. Each holder is on
- * its caller's stack, linked in while it owns the inode;
- * quarantine_holds_lock only guards the list and is never held across file
- * I/O.
+ * wait falls on the restore. Should that mount stall in the middle of one,
+ * a scan gives up after QUARANTINE_SCAN_WAIT_MS and reports its verdict
+ * without quarantining: the file is still refused, and the next scan can
+ * quarantine it. Each holder is on its caller's stack, linked in while it
+ * owns the inode; quarantine_holds_lock only guards the list and is never
+ * held across file I/O.
  *
  * A scan whose fstat() failed passes st == NULL: it cannot tell which inode
  * it has, so it and every restore exclude each other.
@@ -510,6 +514,10 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  * called off, however long the filesystem takes over it. */
 #define QUARANTINE_RESTORE_WAIT_SECS 10
 #define QUARANTINE_RESTORE_MAX_SECS 25
+/* A restore's hold normally lasts far less. A scan waits at most twice (for
+ * its file, then for a copy of it), which fits in the 2 s that the kernel's
+ * default daemon_timeout_ms leaves over SCAN_TIMEOUT_SECS. */
+#define QUARANTINE_SCAN_WAIT_MS 500
 struct quarantine_hold {
   struct quarantine_hold *next;
   dev_t dev;
@@ -521,7 +529,7 @@ static struct quarantine_hold *quarantine_holds;
 static pthread_mutex_t quarantine_holds_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t quarantine_holds_cv = PTHREAD_COND_INITIALIZER;
 
-/* False, with nothing held, only for a restore that waited too long. */
+/* False, with nothing held, if the wait took too long. */
 static bool quarantine_inode_lock(struct quarantine_hold *h,
                                   const struct stat *st, bool restore) {
   struct quarantine_hold *o;
@@ -529,7 +537,13 @@ static bool quarantine_inode_lock(struct quarantine_hold *h,
   int rc = 0;
 
   clock_gettime(CLOCK_MONOTONIC, &until);
-  until.tv_sec += QUARANTINE_RESTORE_WAIT_SECS;
+  if (restore) {
+    until.tv_sec += QUARANTINE_RESTORE_WAIT_SECS;
+  } else {
+    until.tv_nsec += QUARANTINE_SCAN_WAIT_MS * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+  }
   h->any = !st;
   h->dev = st ? st->st_dev : 0;
   h->ino = st ? st->st_ino : 0;
@@ -546,11 +560,8 @@ static bool quarantine_inode_lock(struct quarantine_hold *h,
       pthread_mutex_unlock(&quarantine_holds_lock);
       return false;
     }
-    if (restore)
-      rc = pthread_cond_clockwait(&quarantine_holds_cv, &quarantine_holds_lock,
-                                  CLOCK_MONOTONIC, &until);
-    else
-      pthread_cond_wait(&quarantine_holds_cv, &quarantine_holds_lock);
+    rc = pthread_cond_clockwait(&quarantine_holds_cv, &quarantine_holds_lock,
+                                CLOCK_MONOTONIC, &until);
   }
   h->next = quarantine_holds;
   quarantine_holds = h;
@@ -567,6 +578,17 @@ static void quarantine_inode_unlock(struct quarantine_hold *h) {
   *pp = h->next;
   pthread_cond_broadcast(&quarantine_holds_cv);
   pthread_mutex_unlock(&quarantine_holds_lock);
+}
+
+/* For a scan that gave up in quarantine_inode_lock(). */
+static void log_not_quarantined(const char *path) {
+  char esc[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
+
+  if (wire_escape(path, esc, sizeof(esc)) != 0)
+    snprintf(esc, sizeof(esc), "?");
+  fprintf(stderr,
+          "avd: \"%s\" was NOT quarantined: a restore is taking too long\n",
+          esc);
 }
 
 /* Durable quarantine sidecar - see write_quarantine_meta()'s comment on
@@ -2193,15 +2215,21 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
    * it is locked down: the sidecar makes it restorable, and a restore could
    * otherwise move it out before the fchmodat(). No restore can know this
    * entry yet, so this waits only if the fstatat() fails, and then only for
-   * a restore's short hold. */
+   * a restore's short hold. If even that takes too long, drop the copy. */
   if (!linked) {
     struct stat copy_st;
 
-    quarantine_inode_lock(
-        &copy_hold,
-        fstatat(qdirfd, name, &copy_st, AT_SYMLINK_NOFOLLOW) == 0 ? &copy_st
-                                                                  : NULL,
-        false);
+    if (!quarantine_inode_lock(
+            &copy_hold,
+            fstatat(qdirfd, name, &copy_st, AT_SYMLINK_NOFOLLOW) == 0
+                ? &copy_st
+                : NULL,
+            false)) {
+      log_not_quarantined(path);
+      unlinkat(qdirfd, name, 0);
+      close(qdirfd);
+      return;
+    }
   }
 
   /* Sidecar metadata written before the chmod(dest, 0000) below, and
@@ -2293,13 +2321,18 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
 /* A scan's quarantine step: quarantine_file() with fd's inode held, so it
  * cannot overlap a restore of the same file. A network or FUSE filesystem
  * can fail fstat() on an open fd; the file is still quarantined then, with
- * every restore held off instead of just its own. */
+ * every restore held off instead of just its own. If a restore has stalled
+ * with the file, it is left where it is, so that the verdict is not late. */
 static void quarantine_scanned(int fd, const char *path, const char *rule_name,
                                const char *sha256_hex) {
   struct quarantine_hold hold;
   struct stat st;
 
-  quarantine_inode_lock(&hold, fstat(fd, &st) == 0 ? &st : NULL, false);
+  if (!quarantine_inode_lock(&hold, fstat(fd, &st) == 0 ? &st : NULL,
+                             false)) {
+    log_not_quarantined(path);
+    return;
+  }
   quarantine_file(fd, path, rule_name, sha256_hex);
   quarantine_inode_unlock(&hold);
 }
@@ -5559,19 +5592,23 @@ static void quarantine_claimed(int fd, const char *id,
  * the final fchmod(). It is not chowned here to get around that, as another
  * link to the same inode may be in the middle of its own restore. A read
  * lease is then granted only if no writer is left. It is a probe, dropped
- * again at once.
+ * again at once. Overlayfs grants it despite a writable mapping, which counts
+ * only on the layer below, so nothing can be ruled out there.
  *
  * Reads the whole file, so call it without holding the inode. *st gets the
  * state that was checked; if st_ctim differs later, check again. */
 static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
                              const char *esc_dest, struct stat *st) {
   const char *why = NULL;
+  struct statfs fs;
   char hex[65];
 
   if (fstat(qfd, st) != 0 || (st->st_mode & 07333)) /* anything but read */
     why = "it is not locked down";
   else if (st->st_uid != geteuid() || meta->original_uid != geteuid())
     why = "only files owned by avd's own user get them back";
+  else if (fstatfs(qfd, &fs) != 0 || fs.f_type == OVERLAYFS_SUPER_MAGIC)
+    why = "open writers cannot be ruled out on this filesystem";
   else if (fcntl(qfd, F_SETLEASE, F_RDLCK) != 0)
     why = errno == EAGAIN ? "a process still has it open for writing"
                           : "open writers could not be ruled out";
