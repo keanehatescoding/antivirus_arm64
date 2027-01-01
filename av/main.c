@@ -2002,7 +2002,9 @@ static int av_vfs_open_entry(struct kretprobe_instance *ri,
   unsigned long ret_addr = procedure_link_pointer(regs);
   unsigned long skip = READ_ONCE(av_dentry_open_ret);
 
-  if (READ_ONCE(av_open_learner) == current)
+  /* Only the first open of each call: on overlayfs it opens a second file,
+   * through dentry_open(), before it returns. */
+  if (READ_ONCE(av_open_learner) == current && !READ_ONCE(av_open_learned))
     WRITE_ONCE(av_open_learned, ret_addr);
   if (skip && ret_addr == skip) {
     atomic_inc(&av_open_hits);
