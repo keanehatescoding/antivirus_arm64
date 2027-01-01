@@ -122,8 +122,8 @@ via kprobes and talks to the avd userspace daemon over netlink for
 anything heavier. Ships as DKMS source and is rebuilt automatically
 against every installed kernel.
 
-arm64 only as shipped - the open hook resolves __arm64_sys_openat by name
-and handlers read arm64 registers. Needs a kernel with CONFIG_KPROBES=y
+arm64 only as shipped - the hooks are chosen for what arm64 kernels allow to
+be probed, and one reads arm64 registers. Needs a kernel with CONFIG_KPROBES=y
 and CONFIG_SECURITY_PATH=y (set wherever AppArmor or Landlock is).
 
 %package -n hyprav-gui

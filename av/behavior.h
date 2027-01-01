@@ -88,17 +88,18 @@ void av_behavior_record_exec(pid_t pid, const char *path,
                               const struct dentry *dentry,
                               const char *sha256_hex, u64 start_time);
 
-/* Called from the openat work handler. If the open is write-intent
- * (flags indicate O_WRONLY/O_RDWR/O_CREAT/O_TRUNC) this updates the
+/* Called from the open work handler, for an open with write intent
+ * (O_WRONLY/O_RDWR/O_CREAT/O_TRUNC) that succeeded. Updates the
  * sliding-window counter and checks the sensitive-path list, killing
  * target_pid and logging if either heuristic trips - UNLESS this
  * process's binary hash is on the trusted list, in which case the
  * rapid-write counter is skipped entirely (the sensitive-path check
- * still applies regardless of trust). Safe to call for every openat
- * regardless of flags - it's a no-op for read-only opens. `pid` is
+ * still applies regardless of trust). `path` is the opened file's path;
+ * `outside` is the same file as seen from outside the caller's chroot(),
+ * or NULL, and is used for the sensitive-path check only. `pid` is
  * the tgid - see the note above. */
-void av_behavior_check_openat(pid_t pid, const char *path, int flags,
-                               struct pid *target_pid);
+void av_behavior_check_open(pid_t pid, const char *path, const char *outside,
+                            struct pid *target_pid);
 
 /* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
  * `path` (the absolute path of the entry the kernel resolved) is on the
@@ -143,7 +144,7 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
  * regardless of which specific extension a given family happens to
  * use, rather than a brittle hardcoded extension blocklist. Also
  * flags a rename involving a sensitive path on either end. Same
- * trust exemption as av_behavior_check_openat: trust skips the
+ * trust exemption as av_behavior_check_open: trust skips the
  * volume-based signal only, never the sensitive-path check. `pid` is
  * the tgid - see the note above.
  * `old_outside`/`new_outside` are the same names as seen from outside the
@@ -189,7 +190,7 @@ int av_behavior_protect_proc_init(void);
 void av_behavior_protect_proc_exit(void);
 
 /* Sensitive-path list: the set of paths that
- * av_behavior_check_openat()/_unlink()/_rename() flag as a strongest-
+ * av_behavior_check_open()/_unlink()/_rename() flag as a strongest-
  * single-event signal. Unlike the volume-based heuristics this list is
  * NOT exempted for trusted processes - a match here always fires. A
  * match either kills or, for paths package updates and image builders
@@ -206,8 +207,7 @@ void av_behavior_protect_proc_exit(void);
  *     containing a directory literally named the same. Kills.
  *   - AV_SENSITIVE_KIND_FILE: a file or directory at a fixed place, like
  *     "/etc/passwd". Kills there; the same name under another directory
- *     (/tmp/build/etc/passwd) is only logged, unless the path could not
- *     be resolved, as it may then be the real one. Matches whole path
+ *     (/tmp/build/etc/passwd) is only logged. Matches whole path
  *     components, so "/etc/passwd.bak" is neither. Must not end in '/'.
  *   - AV_SENSITIVE_KIND_LOG_PREFIX: matches like _PREFIX, only logs.
  *
