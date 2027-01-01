@@ -10,7 +10,7 @@
  * is a tgid, and correctly detecting "the whole process is gone" from
  * an exit hook means reasoning about thread-group-leader-vs-last-
  * thread teardown timing, which is exactly the kind of version-
- * fragile kernel API area main.c's openat/write() comment already
+ * fragile kernel API area main.c's open/write() comment already
  * avoids elsewhere. A sweep that checks liveness via
  * pid_task(find_vpid(pid), PIDTYPE_TGID) gets the same end state
  * (stale entries eventually reclaimed) without that fragility, and
@@ -1106,7 +1106,7 @@ static void protected_table_destroy(void) {
  * living in two separate arrays; classify_path() below walks the
  * table once and dispatches on kind.
  *
- * classify_path() is called from av_behavior_check_openat/_unlink/
+ * classify_path() is called from av_behavior_check_open/_unlink/
  * _rename OUTSIDE behavior_lock (see those callers above), so
  * sensitive_lock is an entirely independent lock - no nesting with
  * behavior_lock or protected_lock is possible, and none of the write-
@@ -1641,7 +1641,7 @@ static u32 pid_key(pid_t pid) { return (u32)pid; }
  * the table can never stay permanently full of untouchable entries,
  * because SOME entry is always the least-recently-touched one and
  * becomes evictable. A process actively triggering the checks that
- * record activity for it (openat/rename/exec - unlink is a read-only
+ * record activity for it (open/rename/exec - unlink is a read-only
  * find_entry() lookup and deliberately does not touch LRU order)
  * keeps refreshing its own last_touched and is never the eviction
  * target; only idle entries - the ones least likely to be mid-attack
@@ -1714,7 +1714,7 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
   if (e) {
     /* Hit: refresh LRU position here rather than inside find_entry(),
      * which stays free of writes - only the hooks that actually
-     * register activity for a pid (openat/rename/exec) should keep it
+     * register activity for a pid (open/rename/exec) should keep it
      * off the eviction block. */
     e->last_touched = jiffies;
     return e;
@@ -1747,7 +1747,7 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
  * "/etc/passwd.bak", "/etc/passwd.new", or any other .../etc/passwd*
  * path - not just the real file. Since this feeds a heuristic that
  * can get a process killed (classify_path() below, via
- * av_behavior_check_openat()/_unlink()/_rename()), a backup/staging
+ * av_behavior_check_open()/_unlink()/_rename()), a backup/staging
  * file with the real name as a prefix shouldn't count as touching
  * the sensitive path itself. Requires a '/' or end-of-string right
  * after the match - i.e. the matched segment has to be a complete
@@ -1768,13 +1768,6 @@ static bool path_has_bounded_substring(const char *path, const char *needle) {
   return false;
 }
 
-/* Whether `path` is still as the caller spelled it: relative because its
- * directory could not be resolved, or too deep for normalize_abs_path() to
- * collapse its ".." components (main.c). It can then name any file. */
-static bool path_is_unresolved(const char *path) {
-  return path[0] != '/' || strstr(path, "/../") != NULL;
-}
-
 /* What one table entry makes of `path`. */
 static enum av_path_class sensitive_entry_class(const char *path,
                                                 const char *needle, int kind) {
@@ -1789,10 +1782,8 @@ static enum av_path_class sensitive_entry_class(const char *path,
   case AV_SENSITIVE_KIND_FILE:
     if (at_start && (path[len] == '\0' || path[len] == '/'))
       return AV_PATH_KILL;
-    if (!path_has_bounded_substring(path, needle))
-      return AV_PATH_NORMAL;
-    /* May be the real file rather than a copy: do not let it off. */
-    return path_is_unresolved(path) ? AV_PATH_KILL : AV_PATH_LOG;
+    return path_has_bounded_substring(path, needle) ? AV_PATH_LOG
+                                                    : AV_PATH_NORMAL;
   default: /* AV_SENSITIVE_KIND_SUBSTRING */
     return path_has_bounded_substring(path, needle) ? AV_PATH_KILL
                                                     : AV_PATH_NORMAL;
@@ -2000,7 +1991,7 @@ static void log_sensitive(struct pid *target_pid, const char *oldpath,
  * have since exited. Runs from process context (workqueue), so it may
  * sleep - but it must NOT hold behavior_lock across the whole table:
  * that mutex is also taken by every detection hook
- * (av_behavior_check_openat()/_unlink()/_rename(),
+ * (av_behavior_check_open()/_unlink()/_rename(),
  * av_behavior_record_exec()), so one long sweep and all live detection
  * are mutually exclusive, for a hold time that scales with
  * tracked-process count - exactly what a fork-heavy workload inflates
@@ -2243,53 +2234,59 @@ void av_behavior_record_exec(pid_t pid, const char *path,
   mutex_unlock(&behavior_lock);
 }
 
-void av_behavior_check_openat(pid_t pid, const char *path, int flags,
-                              struct pid *target_pid) {
+void av_behavior_check_open(pid_t pid, const char *path, const char *outside,
+                            struct pid *target_pid) {
   struct av_behavior_entry *e;
-  enum av_path_class cls;
-  bool rapid = false;
-
-  /* Read-only opens aren't interesting for either heuristic here. */
-  if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
-    return;
-
   /* Pseudo-filesystem/device paths never count toward either
    * heuristic - see the comment on excluded_path_prefixes for why. */
-  if (path_is_pseudo_fs(path))
-    return;
+  bool pseudo = path_is_pseudo_fs(path);
+  enum av_path_class cls = pseudo ? AV_PATH_NORMAL : classify_path(path);
+  const char *logged = path;
+  bool rapid = false;
 
-  cls = classify_path(path);
+  /* As in av_behavior_check_rename(): the name seen from outside a chroot
+   * counts for this check only, not for the exclusions below. */
+  if (outside && !path_is_pseudo_fs(outside)) {
+    enum av_path_class outside_cls = classify_path(outside);
 
-  mutex_lock(&behavior_lock);
-  e = get_or_create_entry(pid);
-  if (e && !e->trusted && !path_is_rapid_write_noise(path)) {
-    /* Rapid-write counting is skipped ENTIRELY for a trusted
-     * process (see behavior.h) or a cache/journal-shaped path -
-     * not just given a higher threshold. The sensitive-path check
-     * above still applies regardless; only the volume-based signal
-     * is exempted. */
-    u32 path_hash = full_name_hash(NULL, path, strlen(path));
-    unsigned int in_window = sliding_window_note(
-        path_hash, jiffies, (unsigned int)write_open_window_ms,
-        e->recent_path_hashes,
-        e->recent_path_jiffies, MAX_TRACKED_PATHS, &e->recent_path_next,
-        &e->recent_path_filled);
-
-    if (in_window > (unsigned int)write_open_threshold)
-      rapid = true;
+    if (outside_cls > cls) {
+      cls = outside_cls;
+      logged = outside;
+    }
   }
-  mutex_unlock(&behavior_lock);
+
+  if (!pseudo) {
+    mutex_lock(&behavior_lock);
+    e = get_or_create_entry(pid);
+    if (e && !e->trusted && !path_is_rapid_write_noise(path)) {
+      /* Rapid-write counting is skipped ENTIRELY for a trusted
+       * process (see behavior.h) or a cache/journal-shaped path -
+       * not just given a higher threshold. The sensitive-path check
+       * above still applies regardless; only the volume-based signal
+       * is exempted. */
+      u32 path_hash = full_name_hash(NULL, path, strlen(path));
+      unsigned int in_window = sliding_window_note(
+          path_hash, jiffies, (unsigned int)write_open_window_ms,
+          e->recent_path_hashes, e->recent_path_jiffies, MAX_TRACKED_PATHS,
+          &e->recent_path_next, &e->recent_path_filled);
+
+      if (in_window > (unsigned int)write_open_threshold)
+        rapid = true;
+    }
+    mutex_unlock(&behavior_lock);
+  }
 
   /* A log-only path still counts toward the volume heuristic. */
   if (cls == AV_PATH_LOG)
-    log_sensitive(target_pid, NULL, path,
+    log_sensitive(target_pid, NULL, logged,
                   "write-intent open of sensitive path");
 
   /* cppcheck-suppress knownConditionTrueFalse
    * False positive: cppcheck can't expand the hash_for_each() in
    * classify_path(), so it thinks the class never changes. */
   if (cls == AV_PATH_KILL)
-    kill_with_reason(target_pid, path, "write-intent open of sensitive path");
+    kill_with_reason(target_pid, logged,
+                     "write-intent open of sensitive path");
   else if (rapid)
     kill_with_reason(target_pid, path,
                      "rapid file modification (possible ransomware pattern)");
@@ -2302,7 +2299,7 @@ void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
     return;
   cls = classify_path(path);
   /* cppcheck-suppress knownConditionTrueFalse
-   * Same false positive as in av_behavior_check_openat() above. */
+   * Same false positive as in av_behavior_check_open() above. */
   if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "deletion of sensitive path");
   else if (cls == AV_PATH_LOG)
@@ -2626,7 +2623,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
   }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
-   * heuristic - same reasoning as av_behavior_check_openat. Checked on
+   * heuristic - same reasoning as av_behavior_check_open. Checked on
    * BOTH ends: a rename touching /proc, /sys, or /dev on either side
    * isn't a meaningful signal for that heuristic. This only gates the
    * rapid-rename counter below, never the sensitive-path check above. */
@@ -2637,7 +2634,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
         !path_is_pseudo_fs(newpath) && !path_is_rapid_write_noise(oldpath) &&
         !path_is_rapid_write_noise(newpath)) {
       /* Same true-sliding-window + distinct-source-file dedup pattern
-       * as av_behavior_check_openat's write-open counter, just with
+       * as av_behavior_check_open's write-open counter, just with
        * its own independent ring-buffer fields - see the struct
        * comment. Trust and cache/journal-shaped-path exemptions are
        * identical too: they skip ONLY this volume-based signal, the
