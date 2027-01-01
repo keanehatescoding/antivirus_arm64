@@ -1462,6 +1462,59 @@ static int check_protected_dead_leader(void) {
   return failed;
 }
 
+/* printk cuts a record off at 1024 bytes. A longer path must not push the
+ * reason and the pid out of a detection's line: its middle is left out. */
+static int check_long_path_case(void) {
+  static char path[1400], want[600];
+  const char *log = "";
+  size_t n;
+  int i, status;
+  pid_t pid;
+
+  strcpy(path, "/tmp/long");
+  if (mkdir(path, 0755) != 0)
+    die("mkdir /tmp/long");
+  for (i = 0; i < 5; i++) {
+    n = strlen(path);
+    path[n] = '/';
+    memset(path + n + 1, 'a' + i, 230);
+    path[n + 231] = '\0';
+    if (mkdir(path, 0755) != 0)
+      die("mkdir long path");
+  }
+  strcat(path, "/x");
+  write_file(path, EICAR);
+
+  pid = fork();
+  if (pid < 0)
+    die("fork(long path case)");
+  if (pid == 0) {
+    execl(path, path, (char *)NULL);
+    sleep(30); /* ENOEXEC: not a program, but av.ko has seen the exec */
+    _exit(0);
+  }
+  if (waitpid(pid, &status, 0) != pid)
+    die("waitpid(long path case)");
+
+  n = strlen(path);
+  snprintf(want, sizeof(want),
+           "event=detected action=kill type=signature path=\"%.100s\\...%s\" "
+           "reason=\"signature:EICAR-Test-File\" pid=%d dev=",
+           path, path + n - 196, (int)pid);
+  for (i = 0; i < 50; i++) {
+    log = read_kernel_log();
+    if (strstr(log, want))
+      break;
+    usleep(100 * 1000);
+  }
+  if (i < 50 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+    return 0;
+  outmsg("QEMU_TEST: FAIL: long path case: status 0x%x, expected a kill and "
+         "this in the log: %s\n",
+         status, want);
+  return 1;
+}
+
 /* mq_unlink() reaches security_inode_unlink() without security_path_unlink().
  * Before the first real unlink, that must not make av.ko report the path hook
  * as dead. Run right after the module is loaded; returns nonzero on failure. */
@@ -1868,6 +1921,13 @@ int main(int argc, char *const argv[]) {
     }
   }
   outmsg("QEMU_TEST: EICAR detection check passed\n");
+
+  if (check_long_path_case()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    poweroff_now();
+    return 1;
+  }
+  outmsg("QEMU_TEST: long path check passed\n");
 
   /* ---- Regression case: cold-pathname exec ----
    * cold_launcher.c is a dedicated, separate binary specifically so

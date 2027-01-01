@@ -1080,8 +1080,8 @@ static void av_kill(struct av_work *aw, const char *path, const char *type,
    * ("signature"/"daemon"/"fail-closed"), never formatted input.
    * esc_reason is stack-sized: every current reason fits in ~128
    * bytes; the escaper truncates safely regardless. */
-  esc_path = kmalloc(PATH_MAX, GFP_KERNEL);
-  log_path = esc_path ? av_escape_log_str(path, esc_path, PATH_MAX)
+  esc_path = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
+  log_path = esc_path ? av_escape_log_path(path, esc_path)
                       : "<path-escape-oom>";
   av_escape_log_str(reason, esc_reason, sizeof(esc_reason));
 
@@ -1104,9 +1104,9 @@ static void av_kill(struct av_work *aw, const char *path, const char *type,
    * an operator-managed allow-list, same suppressed-not-skipped
    * treatment as the PID-1 guard above. */
   if (av_behavior_target_is_protected(pid, protected_path, PATH_MAX)) {
-    char *esc_prot = kmalloc(PATH_MAX, GFP_KERNEL);
+    char *esc_prot = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
     const char *log_prot = esc_prot && protected_path
-        ? av_escape_log_str(protected_path, esc_prot, PATH_MAX)
+        ? av_escape_log_path(protected_path, esc_prot)
         : (protected_path ? "<path-escape-oom>" : "?");
     pr_alert("kernel-av: event=suppressed action=none type=%s "
              "path=\"%s\" reason=\"%s\" pid=%d protected_exe=\"%s\"\n",
@@ -1280,8 +1280,8 @@ static void av_work_fn(struct work_struct *w) {
    * path rather than skipped - a missing path on an error line is
    * strictly better than a missing line (see the audit note at the
    * hash-error log below). */
-  esc_path = kmalloc(PATH_MAX, GFP_KERNEL);
-  log_path = esc_path ? av_escape_log_str(abs_path, esc_path, PATH_MAX)
+  esc_path = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
+  log_path = esc_path ? av_escape_log_path(abs_path, esc_path)
                       : "<path-escape-oom>";
 
   ret = hash_file_multi(aw->file, &digest, &ident);
