@@ -30,10 +30,10 @@
 # Set-uid/set-gid come back only on the bytes that were scanned, with no
 # writer left who could change them, and only on avd's own files: another
 # owner could chmod and rewrite them. The file is not chowned before the
-# restore holds it, which could hit another link's restore. On overlayfs a
-# writer cannot be ruled out, so they never come back there. And a restore
-# looks up no path while it holds the inode: an unresponsive mount would block
-# scans of that file.
+# restore holds it, which could hit another link's restore. On overlayfs and
+# any filesystem not known to report a writable mapping, they never come back.
+# And a restore looks up no path while it holds the inode: an unresponsive
+# mount would block scans of that file.
 #
 # A DELETE during a RESTORE of the same entry must be refused: it would take
 # the half-restored entry for a leftover sidecar and erase the only record of
@@ -48,9 +48,8 @@ set -u
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD="$REPO_ROOT/userspace/avd/avd.c"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_qrestore.XXXXXX")" || exit 1
-QDIR=""
 # shellcheck disable=SC2317,SC2329
-cleanup() { rm -rf "$BUILD_DIR" ${QDIR:+"$QDIR"}; }
+cleanup() { rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
 
 : > "$BUILD_DIR/func.inc"
@@ -69,6 +68,7 @@ for sym in 'struct quarantine_hold {' \
            'static struct quarantine_claim *quarantine_claims;' \
            'static pthread_mutex_t quarantine_claims_lock' \
            'static void quarantine_claimed(' \
+           'static bool lease_sees_mappings(' \
            'static bool restore_setid_ok(' \
            'static const char *quarantine_restore(' \
            'static const char *quarantine_delete(' \
@@ -113,8 +113,6 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
-
-#include <linux/magic.h>
 
 #include "sha256.h"
 #define MAX_FUZZY_TLSH_FILE_SIZE (256 * 1024 * 1024)
@@ -167,11 +165,21 @@ static int spy_fstat(int fd, struct stat *st) {
     st->st_uid++;
   return rc;
 }
-static bool on_overlayfs; /* pretend, whatever the directory is on */
-static int spy_fstatfs(int fd, struct statfs *fs) {
-  int rc = fstatfs(fd, fs);
+/* The filesystem the restore is told the file is on. By default one it trusts,
+ * so that every other rule is tested wherever this runs; REAL_FS asks the
+ * kernel. */
+#define REAL_FS 1L
+#define FAIL_FSTATFS 2L
+static long fs_type = 0x01021994; /* tmpfs */
+static int spy_fstatfs(int fd, struct statfs *sfs) {
+  int rc = fstatfs(fd, sfs);
 
-  fs->f_type = on_overlayfs ? OVERLAYFS_SUPER_MAGIC : TMPFS_MAGIC;
+  if (fs_type == FAIL_FSTATFS) {
+    errno = EIO;
+    return -1;
+  }
+  if (rc == 0 && fs_type != REAL_FS)
+    sfs->f_type = fs_type;
   return rc;
 }
 static void send_err(int fd, const char *msg) {
@@ -556,7 +564,8 @@ int main(int argc, char **argv) {
   /* When set-uid/set-gid come back. */
   {
     enum { SAME, CHANGED, NODIGEST, WRITER, MAPPED, LIVE, TOUCHED,
-           FOREIGN, FOREIGN_META, OVERLAY, SLOW, PLAIN };
+           FOREIGN, FOREIGN_META, SLOW, PLAIN, OVERLAY, UNKNOWN_FS,
+           NO_STATFS };
     static const struct {
       mode_t mode, want;
       const char *what;
@@ -570,9 +579,11 @@ int main(int argc, char **argv) {
         [TOUCHED] = {06755, 0, "changed during the check: refused"},
         [FOREIGN] = {06755, 0755, "owned by another user: 0755"},
         [FOREIGN_META] = {06755, 0755, "to be owned by another user: 0755"},
-        [OVERLAY] = {06755, 0755, "quarantined on overlayfs: 0755"},
         [SLOW] = {06755, 0, "out of time in the last check: refused"},
         [PLAIN] = {0640, 0640, "changed, no set-uid/set-gid: 0640 kept"},
+        [OVERLAY] = {06755, 0755, "on overlayfs: 0755"},
+        [UNKNOWN_FS] = {06755, 0755, "on an unknown filesystem: 0755"},
+        [NO_STATFS] = {06755, 0755, "filesystem not readable: 0755"},
     };
 
     held_lookups = hashed_held = unheld_chowns = late_held_fstats = 0;
@@ -582,11 +593,6 @@ int main(int argc, char **argv) {
       void *map = NULL;
       bool ok;
 
-      if (i == MAPPED && argc > 2) {
-        printf("  SKIP: restore: %s (no directory off overlayfs)\n",
-               c[i].what);
-        continue;
-      }
       snprintf(entry, sizeof(entry), "%s/e.quarantined", dir);
       if ((unlink(cur_meta.original_path) != 0 && errno != ENOENT) ||
           (unlink(entry) != 0 && errno != ENOENT))
@@ -606,12 +612,18 @@ int main(int argc, char **argv) {
       foreign_inode = i == FOREIGN;
       fake_fchown = i == FOREIGN_META; /* so that it cannot fail */
       cur_meta.original_uid = i == FOREIGN_META ? me + 1 : me;
-      on_overlayfs = i == OVERLAY;
+      /* A real mapping needs the real filesystem's answer. */
+      fs_type = i == MAPPED       ? REAL_FS
+                : i == OVERLAY    ? 0x794c7630
+                : i == UNKNOWN_FS ? 0x12345678
+                : i == NO_STATFS  ? FAIL_FSTATFS
+                                  : 0x01021994;
       slow_held_fstat = i == SLOW;
       mode_set = false;
       cmd_quarantine_restore(-1, "e");
       touch_after_hash = foreign_inode = fake_fchown = false;
-      slow_held_fstat = on_overlayfs = false;
+      slow_held_fstat = false;
+      fs_type = 0x01021994;
       cur_meta.original_uid = me;
       restore_max_secs = 600;
       if (i == WRITER)
@@ -823,17 +835,8 @@ if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$BUILD_DIR" \
     cat "$BUILD_DIR/cc.log"
     exit 1
 fi
-# On overlayfs the kernel does not report a writable mapping, which one case
-# relies on: use a tmpfs instead, or skip that case.
-on_overlay() { [ "$(stat -f -c %t "$1")" = 794c7630 ]; }
-QDIR="$BUILD_DIR/q"
-mkdir -p "$QDIR"
-if on_overlay "$QDIR" && [ -d /dev/shm ] && ! on_overlay /dev/shm; then
-    QDIR="$(mktemp -d /dev/shm/av_test_qrestore.XXXXXX)" || QDIR="$BUILD_DIR/q"
-fi
-set -- "$QDIR"
-if on_overlay "$QDIR"; then set -- "$QDIR" overlayfs; fi
-"$BUILD_DIR/harness" "$@" 2> "$BUILD_DIR/harness.err" || {
+mkdir -p "$BUILD_DIR/q"
+"$BUILD_DIR/harness" "$BUILD_DIR/q" 2> "$BUILD_DIR/harness.err" || {
     cat "$BUILD_DIR/harness.err"
     exit 1
 }

@@ -143,13 +143,13 @@ After an `OK`, check the owner and mode in these cases:
 
 - **Set-uid/set-gid.** These bits come back only on a file owned by root
   (avd's own user) that is unchanged since the scan (same SHA-256) and that no
-  process still has open for writing. Otherwise, or if the scan recorded no
-  SHA-256 (as for files over 256 MiB), the file is restored without them and
-  avd logs why. The same goes for a quarantine directory on overlayfs (as in
-  many containers), where a process that still has the file mapped for writing
-  cannot be detected. If it passes that check but is touched before it is moved, the
-  reply is `ERR the quarantined file changed while it was being checked - it is
-  still quarantined, try again`.
+  process still has open for writing. The quarantine directory must also be on
+  ext2/3/4, XFS, Btrfs, F2FS or tmpfs: others, such as overlayfs, may not show
+  that a process can still write to the file through a mapping. Otherwise, or if
+  the scan recorded no SHA-256 (as for files over 256 MiB), the file is restored
+  without them and avd logs why. If it passes that check but is touched before
+  it is moved, the reply is `ERR the quarantined file changed while it was being
+  checked - it is still quarantined, try again`.
 - **Files with several hard links.** Links to one file share its owner and
   mode. If two of them are quarantined, each has its own entry, but the later
   scan finds the file already locked down and records mode 0000. Restoring
