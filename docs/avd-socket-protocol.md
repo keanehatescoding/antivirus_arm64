@@ -352,9 +352,13 @@ it gets there.
     root, since it must change each worker's uid. What this does not do:
     the remaining capabilities still let avd read and replace any file,
     so a compromised daemon can still plant something that root later
-    runs and is still close to root. What it loses is the direct routes:
-    it can no longer load a kernel module, mount, change uid or regain
-    what it gave up.
+    runs and is still close to root. `CAP_SYS_PTRACE` also lets it trace,
+    or write the memory of, any other process, including the supervisor
+    and everything else that runs as full root, and so act with the
+    capabilities it gave up. What it loses is the direct routes: its own
+    threads can no longer load a kernel module, mount, change uid or raise
+    their capabilities again. This limits what a bug in the daemon can do
+    by itself; it does not contain an attacker who runs code in it.
   - *The request is bounded - with caveats.* A request has
     `AVD_SCAN_TIMEOUT_SECS` from when it arrived (kernel-triggered) or
     started (the other paths). If no worker is free by then the scan

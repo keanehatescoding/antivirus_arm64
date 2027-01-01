@@ -3,7 +3,7 @@
  * With AVD_SCAN_PROCS_HARDEN=1 the scan workers already run with no
  * capabilities under a seccomp filter (scanproc_harden.h). This is the
  * other half: the daemon that stays root keeps only the capabilities it
- * still uses after start-up, and none it could hand back to itself.
+ * still uses after start-up, and no thread can raise its own set again.
  *
  * Capabilities are per thread on Linux - capset(2), the bounding set and
  * NO_NEW_PRIVS all act on the calling thread only. avd starts threads in
@@ -38,7 +38,12 @@
  *   CAP_NET_ADMIN       every verdict avd sends av.ko: its genl ops are
  *                       GENL_ADMIN_PERM, checked against the sending task
  *   CAP_SYS_PTRACE      the exec scan's /proc/<pid>/exe fallback for
- *                       another uid's process (ptrace_may_access())
+ *                       another uid's process (ptrace_may_access()).
+ *                       It also allows tracing the supervisor and any
+ *                       other root process, so this reduction does not
+ *                       contain code execution in avd. Dropping it would
+ *                       lose the scan of a file swapped right after
+ *                       exec, and avd could still replace root's files.
  * Gone, among others: CAP_SYS_ADMIN (only fanotify_init()/fanotify_mark()
  * needed it, both done before the main thread's call), CAP_SYS_MODULE,
  * CAP_SETUID, CAP_SETGID, CAP_SETPCAP, CAP_SYS_RAWIO, CAP_MKNOD,
