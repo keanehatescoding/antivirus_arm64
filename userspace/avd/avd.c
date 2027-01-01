@@ -355,6 +355,10 @@ static int family_id;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "running must be lock-free");
 static atomic_int running = 1;
 static YR_RULES *compiled_rules;
+/* Hardened mode: what the workers load them and the corpora from, see
+ * rules_load_isolated(). NULL if this process loaded them itself. */
+static const uint8_t *rules_img;
+static size_t rules_img_len;
 
 /* Runtime-tunable pool sizes - see AVD_SCAN_THREADS_DEFAULT's comment
  * above and parse_tunable_env() below. Set once in main() before any
@@ -737,22 +741,31 @@ nla_put_failure:
   return -1;
 }
 
-/* One rule file found in the rules directory. */
+/* One rule file found by rule_files_list(). */
 struct rule_file {
   char *path;
+  int fd;    /* already open, or -1: rules_compile() opens it */
   bool skip; /* unreadable, or has compile errors */
 };
 
 static void rule_files_free(struct rule_file *files, size_t n) {
-  for (size_t i = 0; i < n; i++)
+  for (size_t i = 0; i < n; i++) {
+    if (files[i].fd >= 0)
+      close(files[i].fd);
     free(files[i].path);
+  }
   free(files);
 }
 
-/* Lists every *.yar or *.yara file in `dir`, in directory order. Returns 0,
- * or -1 (reported) with nothing left to free. */
-static int rule_files_list(const char *dir, struct rule_file **files_out,
-                           size_t *n_out) {
+/* Lists every *.yar or *.yara file in `dir`, in directory order. With
+ * `open_now` also opens each one, for a caller that is about to give up the
+ * right to (see rules_loader_main()); no content is read. A file that cannot
+ * be opened is reported and left out, as rules_compile() does, but running
+ * out of descriptors is an error: that would drop good rules without a
+ * reason the operator could see in the file. Returns 0, or -1 (reported)
+ * with nothing left to free. */
+static int rule_files_list(const char *dir, bool open_now,
+                           struct rule_file **files_out, size_t *n_out) {
   struct rule_file *files = NULL;
   size_t n = 0, cap = 0;
   struct dirent *entry;
@@ -770,6 +783,7 @@ static int rule_files_list(const char *dir, struct rule_file **files_out,
     bool is_yar = len >= 4 && !strcmp(entry->d_name + len - 4, ".yar");
     bool is_yara = len >= 5 && !strcmp(entry->d_name + len - 5, ".yara");
     char *path;
+    int fd = -1;
 
     if (!is_yar && !is_yara)
       continue;
@@ -789,7 +803,20 @@ static int rule_files_list(const char *dir, struct rule_file **files_out,
     if (!path)
       goto oom;
     snprintf(path, size, "%s/%s", dir, entry->d_name);
-    files[n++] = (struct rule_file){.path = path};
+    if (open_now) {
+      fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (fd < 0) {
+        bool none_left = errno == EMFILE || errno == ENFILE;
+
+        fprintf(stderr, "avd: could not open rule file %s: %s\n", path,
+                strerror(errno));
+        free(path);
+        if (none_left)
+          goto fail;
+        continue;
+      }
+    }
+    files[n++] = (struct rule_file){.path = path, .fd = fd};
   }
   closedir(d);
   *files_out = files;
@@ -798,67 +825,58 @@ static int rule_files_list(const char *dir, struct rule_file **files_out,
 
 oom:
   fprintf(stderr, "avd: out of memory listing rules directory \"%s\"\n", dir);
+fail:
   closedir(d);
   rule_files_free(files, n);
   return -1;
 }
 
 /*
- * Loads every *.yar or *.yara file in `dir`, compiles them together, and
- * stores the result in compiled_rules. Continues past individual file
- * compile errors (reporting them) rather than failing the whole daemon
- * over one bad rule file - a malformed rule shouldn't take detection
- * offline entirely.
+ * Compiles `files` (from rule_files_list()) together, and stores the result
+ * in compiled_rules. Continues past individual file compile errors
+ * (reporting them) rather than failing the whole daemon over one bad rule
+ * file - a malformed rule shouldn't take detection offline entirely.
  *
  * A YR_COMPILER is unusable once a file has had errors: the next
- * yr_compiler_add_file() or yr_compiler_get_rules() on it fails an assert()
+ * yr_compiler_add_fd() or yr_compiler_get_rules() on it fails an assert()
  * inside libyara and aborts avd. So a bad file is marked, and the others are
  * compiled again from the start with a new compiler. Every restart marks one
  * more file, so this ends. Compiling each file on its own first would be
  * simpler but wrong: a rule may refer to a rule in another file.
  */
-static int load_rules(const char *dir) {
+static int rules_compile(const char *dir, struct rule_file *files, size_t n) {
   YR_COMPILER *compiler = NULL;
-  struct rule_file *files = NULL;
-  size_t n_files = 0, i;
   int loaded = 0;
   int total_errors = 0;
-  int ret = -1;
-
-  if (yr_initialize() != ERROR_SUCCESS) {
-    fprintf(stderr, "avd: yr_initialize failed\n");
-    return -1;
-  }
-
-  if (rule_files_list(dir, &files, &n_files) != 0) {
-    yr_finalize();
-    return -1;
-  }
+  size_t i;
 
 restart:
   if (yr_compiler_create(&compiler) != ERROR_SUCCESS) {
     fprintf(stderr, "avd: yr_compiler_create failed\n");
-    compiler = NULL;
-    goto out;
+    return -1;
   }
 
-  for (i = 0; i < n_files; i++) {
-    FILE *fp;
+  for (i = 0; i < n; i++) {
+    int fd = files[i].fd;
     int errors;
 
     if (files[i].skip)
       continue;
 
-    fp = fopen(files[i].path, "r");
-    if (!fp) {
+    /* A descriptor from rule_files_list() stays open: a restart reads it
+     * again, and may no longer be allowed to open the file. */
+    if (fd < 0)
+      fd = open(files[i].path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || (fd == files[i].fd && lseek(fd, 0, SEEK_SET) != 0)) {
       fprintf(stderr, "avd: could not open rule file %s: %s\n", files[i].path,
               strerror(errno));
       files[i].skip = true;
       continue;
     }
 
-    errors = yr_compiler_add_file(compiler, fp, NULL, files[i].path);
-    fclose(fp);
+    errors = yr_compiler_add_fd(compiler, fd, NULL, files[i].path);
+    if (fd != files[i].fd)
+      close(fd);
 
     if (errors > 0) {
       fprintf(stderr, "avd: %d error(s) compiling %s - skipping\n", errors,
@@ -866,13 +884,12 @@ restart:
       total_errors += errors;
       files[i].skip = true;
       yr_compiler_destroy(compiler);
-      compiler = NULL;
       goto restart;
     }
   }
 
   /* Only now is it certain which files are in. */
-  for (i = 0; i < n_files; i++) {
+  for (i = 0; i < n; i++) {
     if (files[i].skip)
       continue;
     printf("avd: loaded rules from %s\n", files[i].path);
@@ -892,17 +909,34 @@ restart:
 
   if (yr_compiler_get_rules(compiler, &compiled_rules) != ERROR_SUCCESS) {
     fprintf(stderr, "avd: yr_compiler_get_rules failed\n");
-    goto out;
-  }
-  ret = 0; /* rules are now owned by compiled_rules */
-
-out:
-  if (compiler)
     yr_compiler_destroy(compiler);
-  rule_files_free(files, n_files);
-  if (ret != 0)
+    return -1;
+  }
+
+  yr_compiler_destroy(compiler); /* rules are now owned by compiled_rules */
+  return 0;
+}
+
+/* Loads every rule file in `dir` into compiled_rules, in this process.
+ * Hardened mode does not use it: see rules_load_isolated(). */
+static int load_rules(const char *dir) {
+  struct rule_file *files;
+  size_t n;
+  int rc;
+
+  if (yr_initialize() != ERROR_SUCCESS) {
+    fprintf(stderr, "avd: yr_initialize failed\n");
+    return -1;
+  }
+  if (rule_files_list(dir, false, &files, &n) != 0) {
     yr_finalize();
-  return ret;
+    return -1;
+  }
+  rc = rules_compile(dir, files, n);
+  rule_files_free(files, n);
+  if (rc != 0)
+    yr_finalize();
+  return rc;
 }
 
 /*
@@ -959,20 +993,10 @@ static int parse_corpus_line(char *line, char **hash_part_out,
   return 1;
 }
 
-static int load_fuzzy_corpus(const char *path) {
-  FILE *fp;
+static int fuzzy_corpus_read(FILE *fp, const char *path) {
   char line[512];
   size_t capacity = 16;
   size_t lineno = 0;
-
-  fp = fopen(path, "r");
-  if (!fp) {
-    fprintf(stderr,
-            "avd: could not open fuzzy corpus \"%s\": %s - "
-            "fuzzy matching disabled\n",
-            path, strerror(errno));
-    return 0; /* not fatal - YARA rules still work without this */
-  }
 
   fuzzy_corpus = malloc(capacity * sizeof(*fuzzy_corpus));
   if (!fuzzy_corpus) {
@@ -1064,6 +1088,23 @@ static int load_fuzzy_corpus(const char *path) {
   }
 
   return 0;
+}
+
+static FILE *fuzzy_corpus_open(const char *path) {
+  FILE *fp = fopen(path, "r");
+
+  if (!fp)
+    fprintf(stderr,
+            "avd: could not open fuzzy corpus \"%s\": %s - "
+            "fuzzy matching disabled\n",
+            path, strerror(errno));
+  return fp; /* NULL is not fatal - YARA rules still work without this */
+}
+
+static int load_fuzzy_corpus(const char *path) {
+  FILE *fp = fuzzy_corpus_open(path);
+
+  return fp ? fuzzy_corpus_read(fp, path) : 0;
 }
 
 /*
@@ -1311,8 +1352,7 @@ static int av_tlsh_selftest(void) {
  * <hex_hash>,<name> per line). Same not-fatal-if-missing stance as
  * load_fuzzy_corpus() and the same reasoning.
  */
-static int load_tlsh_corpus(const char *path) {
-  FILE *fp;
+static int tlsh_corpus_read(FILE *fp, const char *path) {
   char line[512];
   size_t capacity = 16;
   size_t hash_maxlen = av_tlsh_hash_maxlen();
@@ -1328,15 +1368,6 @@ static int load_tlsh_corpus(const char *path) {
             "silently truncating TLSH hashes\n",
             AV_TLSH_HASH_BUFSZ, hash_maxlen + 1);
     return -1;
-  }
-
-  fp = fopen(path, "r");
-  if (!fp) {
-    fprintf(stderr,
-            "avd: could not open TLSH corpus \"%s\": %s - "
-            "TLSH matching disabled\n",
-            path, strerror(errno));
-    return 0; /* not fatal - everything else still works without this */
   }
 
   tlsh_corpus = malloc(capacity * sizeof(*tlsh_corpus));
@@ -1441,6 +1472,23 @@ static int load_tlsh_corpus(const char *path) {
   }
 
   return 0;
+}
+
+static FILE *tlsh_corpus_open(const char *path) {
+  FILE *fp = fopen(path, "r");
+
+  if (!fp)
+    fprintf(stderr,
+            "avd: could not open TLSH corpus \"%s\": %s - "
+            "TLSH matching disabled\n",
+            path, strerror(errno));
+  return fp; /* NULL is not fatal - everything else still works */
+}
+
+static int load_tlsh_corpus(const char *path) {
+  FILE *fp = tlsh_corpus_open(path);
+
+  return fp ? tlsh_corpus_read(fp, path) : 0;
 }
 
 /*
@@ -2511,6 +2559,7 @@ static bool scanproc_child_have_deadline;
 #define AVD_SCANPROC_REPLY_MARGIN_MS 1000
 
 static void scanproc_child_notify_release(void);
+static int rules_img_load(void);
 static uint64_t scanproc_child_request_grant(uint64_t need);
 
 /* Remaining time in nanoseconds from both fields. Comparing truncated
@@ -3429,6 +3478,10 @@ static void scanproc_child_main(int sfd, pid_t parent,
               strerror(errno));
       _exit(64 + step);
     }
+    if (rules_img && rules_img_load() != 0) {
+      fprintf(stderr, "avd: scan worker could not load the rules\n");
+      _exit(1);
+    }
     memset(&ready, 0, sizeof(ready));
     ready.magic = SCANPROC_MAGIC;
     ready.kind = SCANPROC_MSG_READY;
@@ -3885,6 +3938,396 @@ static int scanproc_spawn(struct scanproc *out, bool hardened) {
   return 0;
 }
 
+/* ---- Hardened mode: rules and corpora never parsed as root (#102) --------
+ *
+ * libyara's compiler, and the fuzzy and TLSH parsers, read files that often
+ * come from somebody else (a rule feed, a shared hash list). Loading them in
+ * the root daemon made a parser bug root. With AVD_SCAN_PROCS_HARDEN=1:
+ *
+ *   1. rules_load_isolated() forks a loader before any thread exists. It
+ *      opens the files while it is still root (a rules directory need not
+ *      be readable by anyone else), then gives up root, every capability
+ *      and most system calls (sp_harden(), sp_config.loader), and only then
+ *      reads them. It writes the compiled rules and the accepted corpus
+ *      entries to a memfd and exits.
+ *   2. The daemon seals the memfd and maps it read-only. It reads the
+ *      header's sizes and counts, and nothing else.
+ *   3. Each worker inherits the mapping and loads it in rules_img_load(),
+ *      after its own sp_harden(). yr_rules_load_stream() is not written for
+ *      hostile input, so it must not run in the daemon or the supervisor.
+ *
+ * A loader taken over by a bad rule file can thus decide what the workers
+ * report and try to take them over in turn, and gets no further than a
+ * worker does: no root, no network, nothing to write to but the log.
+ *
+ * YARA's `include` opens its file when the directive is reached, which is
+ * after root is gone: an included file must be readable by
+ * AVD_SCAN_PROCS_USER. One that is not fails that rule file, like any other
+ * compile error.
+ */
+#define RULES_IMG_MAGIC 0x41565231u /* "AVR1" */
+/* Most the loader may write, and allocate on top of what avd holds. */
+#define RULES_IMG_MAX_BYTES ((size_t)1 << 30)
+#define RULES_LOADER_DATA_BYTES ((rlim_t)4 << 30)
+/* A loader still busy after this long is killed and avd does not start. */
+#ifndef RULES_LOADER_TIMEOUT_MS /* the test suite sets a short one */
+#define RULES_LOADER_TIMEOUT_MS (10 * 60 * 1000)
+#endif
+
+/* The image: this header, then the entries of both corpora, then the rules
+ * as yr_rules_save_stream() writes them. Same binary on both sides. */
+struct rules_img_hdr {
+  uint32_t magic;
+  uint32_t reserved;
+  uint64_t fuzzy_count;
+  uint64_t tlsh_count;
+  uint64_t rules_len;
+};
+
+/* For STATUS when this process does not hold the rules itself. Numbers the
+ * loader reported: shown, never used as a size or an index. */
+static bool rules_in_workers;
+static size_t rules_in_workers_fuzzy, rules_in_workers_tlsh;
+
+struct rules_img_cursor {
+  const uint8_t *p;
+  size_t left;
+};
+
+static size_t rules_img_stream_read(void *ptr, size_t size, size_t count,
+                                    void *user) {
+  struct rules_img_cursor *c = user;
+  size_t n;
+
+  if (size == 0 || count == 0)
+    return 0;
+  n = c->left / size;
+  if (n > count)
+    n = count;
+  memcpy(ptr, c->p, n * size);
+  c->p += n * size;
+  c->left -= n * size;
+  return n;
+}
+
+static size_t rules_img_stream_write(const void *ptr, size_t size,
+                                     size_t count, void *user) {
+  return fwrite(ptr, size, count, (FILE *)user);
+}
+
+/* Do the header's counts add up to exactly `len` bytes? */
+static bool rules_img_sane(const struct rules_img_hdr *h, size_t len) {
+  size_t left;
+
+  if (len < sizeof(*h) || h->magic != RULES_IMG_MAGIC)
+    return false;
+  left = len - sizeof(*h);
+  if (h->fuzzy_count > left / sizeof(struct fuzzy_corpus_entry))
+    return false;
+  left -= (size_t)h->fuzzy_count * sizeof(struct fuzzy_corpus_entry);
+  if (h->tlsh_count > left / sizeof(struct tlsh_corpus_entry))
+    return false;
+  left -= (size_t)h->tlsh_count * sizeof(struct tlsh_corpus_entry);
+  return h->rules_len > 0 && h->rules_len == left;
+}
+
+/* In a hardened worker: load what the loader wrote. 0 on success. */
+static int rules_img_load(void) {
+  struct rules_img_hdr h;
+  struct rules_img_cursor c;
+  YR_STREAM st;
+  size_t i;
+  int rc;
+
+  if (rules_img_len < sizeof(h))
+    return -1;
+  memcpy(&h, rules_img, sizeof(h));
+  if (!rules_img_sane(&h, rules_img_len))
+    return -1;
+  c.p = rules_img + sizeof(h);
+  c.left = rules_img_len - sizeof(h);
+
+  /* calloc(0) may return NULL, and an empty corpus is fine. */
+  fuzzy_corpus = calloc((size_t)h.fuzzy_count + 1, sizeof(*fuzzy_corpus));
+  tlsh_corpus = calloc((size_t)h.tlsh_count + 1, sizeof(*tlsh_corpus));
+  if (!fuzzy_corpus || !tlsh_corpus)
+    return -1;
+  rules_img_stream_read(fuzzy_corpus, sizeof(*fuzzy_corpus),
+                        (size_t)h.fuzzy_count, &c);
+  rules_img_stream_read(tlsh_corpus, sizeof(*tlsh_corpus),
+                        (size_t)h.tlsh_count, &c);
+  fuzzy_corpus_count = (size_t)h.fuzzy_count;
+  tlsh_corpus_count = (size_t)h.tlsh_count;
+  for (i = 0; i < fuzzy_corpus_count; i++) {
+    fuzzy_corpus[i].hash[sizeof(fuzzy_corpus[i].hash) - 1] = '\0';
+    fuzzy_corpus[i].name[sizeof(fuzzy_corpus[i].name) - 1] = '\0';
+  }
+  for (i = 0; i < tlsh_corpus_count; i++) {
+    tlsh_corpus[i].hash[sizeof(tlsh_corpus[i].hash) - 1] = '\0';
+    tlsh_corpus[i].name[sizeof(tlsh_corpus[i].name) - 1] = '\0';
+  }
+
+  st.user_data = &c;
+  st.read = rules_img_stream_read;
+  st.write = NULL;
+  rc = yr_rules_load_stream(&st, &compiled_rules);
+  if (rc != ERROR_SUCCESS) {
+    fprintf(stderr, "avd: yr_rules_load_stream failed: error %d\n", rc);
+    compiled_rules = NULL;
+    return -1;
+  }
+  munmap((void *)(uintptr_t)rules_img, rules_img_len);
+  rules_img = NULL;
+  rules_img_len = 0;
+  return 0;
+}
+
+/* The daemon's own mapping is not needed once the supervisor, which every
+ * worker is forked from, has its copy. */
+static void rules_img_release(void) {
+  if (rules_img)
+    munmap((void *)(uintptr_t)rules_img, rules_img_len);
+  rules_img = NULL;
+  rules_img_len = 0;
+}
+
+/* The user hardened workers and the loader run as. -1 (reported) if it is
+ * missing or root. */
+static int scanproc_harden_user(uid_t *uid, gid_t *gid) {
+  const char *user = getenv("AVD_SCAN_PROCS_USER");
+  struct passwd *pw = getpwnam(user && *user ? user : "nobody");
+
+  if (!pw || pw->pw_uid == 0 || pw->pw_gid == 0) {
+    fprintf(stderr,
+            "avd: AVD_SCAN_PROCS_HARDEN=1 but user \"%s\" is missing or "
+            "is root - refusing to start scan workers\n",
+            user && *user ? user : "nobody");
+    return -1;
+  }
+  *uid = pw->pw_uid;
+  *gid = pw->pw_gid;
+  return 0;
+}
+
+/* The loader process. Never returns; exit status 0 means `out` is complete. */
+static void rules_loader_main(int out, const char *rules_dir,
+                              const char *fuzzy_path, const char *tlsh_path,
+                              const struct sp_config *hc) {
+  struct rules_img_hdr h;
+  struct rule_file *files;
+  struct rlimit nofile;
+  FILE *fuzzy_fp, *tlsh_fp, *img;
+  YR_STREAM st;
+  long start, end;
+  size_t n;
+  int step;
+
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (getppid() != hc->parent)
+    _exit(1);
+  prctl(PR_SET_NAME, "avd-rules");
+  scanproc_close_other_fds(out);
+  setvbuf(stdout, NULL, _IOLBF, 0);
+
+  /* Every rule file is open at once. The corpora go first: short of
+   * descriptors, it is then the rule files that fail, which stops avd,
+   * and not a corpus that looks as if it were missing. */
+  if (getrlimit(RLIMIT_NOFILE, &nofile) == 0) {
+    nofile.rlim_cur = nofile.rlim_max;
+    (void)setrlimit(RLIMIT_NOFILE, &nofile);
+  }
+  fuzzy_fp = fuzzy_corpus_open(fuzzy_path);
+  tlsh_fp = tlsh_corpus_open(tlsh_path);
+  if (rule_files_list(rules_dir, true, &files, &n) != 0)
+    _exit(1);
+
+  step = sp_harden(hc);
+  if (step != 0) {
+    fprintf(stderr, "avd: rule loader hardening step %d failed: %s\n", step,
+            strerror(errno));
+    _exit(64 + step);
+  }
+
+  /* No content has been read before this line. */
+  if (rules_compile(rules_dir, files, n) != 0 ||
+      (fuzzy_fp && fuzzy_corpus_read(fuzzy_fp, fuzzy_path) != 0) ||
+      (tlsh_fp && tlsh_corpus_read(tlsh_fp, tlsh_path) != 0)) {
+    fprintf(stderr, "avd: loading the rules and corpora failed\n");
+    _exit(1);
+  }
+
+  memset(&h, 0, sizeof(h));
+  h.magic = RULES_IMG_MAGIC;
+  h.fuzzy_count = fuzzy_corpus_count;
+  h.tlsh_count = tlsh_corpus_count;
+  img = fdopen(out, "w");
+  if (!img)
+    goto write_failed;
+  st.user_data = img;
+  st.read = NULL;
+  st.write = rules_img_stream_write;
+  if (fwrite(&h, sizeof(h), 1, img) != 1 ||
+      fwrite(fuzzy_corpus, sizeof(*fuzzy_corpus), fuzzy_corpus_count, img) !=
+          fuzzy_corpus_count ||
+      fwrite(tlsh_corpus, sizeof(*tlsh_corpus), tlsh_corpus_count, img) !=
+          tlsh_corpus_count ||
+      (start = ftell(img)) < 0 ||
+      yr_rules_save_stream(compiled_rules, &st) != ERROR_SUCCESS ||
+      (end = ftell(img)) < 0)
+    goto write_failed;
+  h.rules_len = (uint64_t)(end - start);
+  if (fseek(img, 0, SEEK_SET) != 0 || fwrite(&h, sizeof(h), 1, img) != 1 ||
+      fflush(img) != 0)
+    goto write_failed;
+  fflush(stdout);
+  _exit(0);
+
+write_failed:
+  fprintf(stderr, "avd: could not write the loaded rules: %s\n",
+          strerror(errno));
+  _exit(1);
+}
+
+static int rules_memfd(void) {
+  int fd = -1;
+
+#ifdef MFD_NOEXEC_SEAL
+  /* Required where vm.memfd_noexec=2; unknown before Linux 6.3. */
+  fd = memfd_create("avd-rules",
+                    MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
+  if (fd >= 0 || errno != EINVAL)
+    return fd;
+#endif
+  fd = memfd_create("avd-rules", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  return fd;
+}
+
+/* Hardened mode's load_rules() + load_fuzzy_corpus() + load_tlsh_corpus().
+ * Call before the first pthread_create() and before scanproc_init(). On
+ * success rules_img is set and the workers load from it. -1 (reported) if
+ * anything failed: the caller must refuse to start. */
+static int rules_load_isolated(const char *rules_dir, const char *fuzzy_path,
+                               const char *tlsh_path) {
+  struct rules_img_hdr h;
+  struct sp_config hc;
+  struct stat st;
+  rlim_t vmdata;
+  void *map;
+  int out, pidfd, status = 0;
+  bool exited;
+  pid_t pid;
+
+  memset(&hc, 0, sizeof(hc));
+  if (scanproc_harden_user(&hc.uid, &hc.gid) != 0)
+    return -1;
+  vmdata = scanproc_vmdata_bytes();
+  if (!vmdata) {
+    fprintf(stderr, "avd: AVD_SCAN_PROCS_HARDEN=1 but VmData cannot be read "
+                    "from /proc/self/status - refusing to load rules without "
+                    "a data limit\n");
+    return -1;
+  }
+  /* Library set-up, no input involved. The loader and the workers, which
+   * need it, inherit it. */
+  if (yr_initialize() != ERROR_SUCCESS) {
+    fprintf(stderr, "avd: yr_initialize failed\n");
+    return -1;
+  }
+  out = rules_memfd();
+  if (out < 0) {
+    fprintf(stderr, "avd: memfd_create for the rules failed: %s\n",
+            strerror(errno));
+    return -1;
+  }
+  hc.loader = true;
+  hc.ipc_fd = out;
+  hc.parent = getpid();
+  hc.data_limit = vmdata + RULES_LOADER_DATA_BYTES;
+  hc.fsize_limit = (rlim_t)RULES_IMG_MAX_BYTES;
+
+  fflush(NULL); /* or the child writes unflushed output a second time */
+  pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "avd: fork for the rule loader failed: %s\n",
+            strerror(errno));
+    close(out);
+    return -1;
+  }
+  if (pid == 0)
+    rules_loader_main(out, rules_dir, fuzzy_path, tlsh_path, &hc);
+
+  pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+  exited = pidfd >= 0 && scanproc_pidfd_wait(pidfd, RULES_LOADER_TIMEOUT_MS);
+  if (!exited) {
+    fprintf(stderr, "avd: %s - stopping it\n",
+            pidfd < 0 ? "cannot watch the rule loader"
+                      : "the rule loader did not finish in time");
+    kill(pid, SIGKILL);
+    /* Stuck in the kernel (a hung network mount, say), it outlives SIGKILL
+     * until that I/O ends. Do not wait for that: avd is about to exit. */
+    for (int t = 0; t < 200 && waitpid(pid, NULL, WNOHANG) == 0; t++)
+      usleep(10000);
+    if (pidfd >= 0)
+      close(pidfd);
+    close(out);
+    return -1;
+  }
+  close(pidfd);
+  while (waitpid(pid, &status, 0) < 0)
+    if (errno != EINTR) {
+      status = -1;
+      break;
+    }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (WIFSIGNALED(status))
+      fprintf(stderr, "avd: the rule loader was killed by signal %d%s\n",
+              WTERMSIG(status),
+              WTERMSIG(status) == SIGSYS
+                  ? " (it made a system call its filter refuses)"
+                  : "");
+    close(out);
+    return -1;
+  }
+
+  /* The loader is gone and could not fork or pass the descriptor on, so
+   * this is the last one. Seal it all the same: what is checked below is
+   * then what every worker gets. */
+  if (fcntl(out, F_ADD_SEALS,
+            F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0 ||
+      fstat(out, &st) != 0) {
+    fprintf(stderr, "avd: could not seal the loaded rules: %s\n",
+            strerror(errno));
+    close(out);
+    return -1;
+  }
+  if (st.st_size < (off_t)sizeof(h) ||
+      (uint64_t)st.st_size > RULES_IMG_MAX_BYTES) {
+    fprintf(stderr, "avd: the rule loader's result has an impossible size\n");
+    close(out);
+    return -1;
+  }
+  map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, out, 0);
+  close(out);
+  if (map == MAP_FAILED) {
+    fprintf(stderr, "avd: could not map the loaded rules: %s\n",
+            strerror(errno));
+    return -1;
+  }
+  memcpy(&h, map, sizeof(h));
+  if (!rules_img_sane(&h, (size_t)st.st_size)) {
+    fprintf(stderr, "avd: the rule loader's result is malformed\n");
+    munmap(map, (size_t)st.st_size);
+    return -1;
+  }
+  rules_img = map;
+  rules_img_len = (size_t)st.st_size;
+  rules_in_workers = true;
+  rules_in_workers_fuzzy = (size_t)h.fuzzy_count;
+  rules_in_workers_tlsh = (size_t)h.tlsh_count;
+  printf("avd: rules and corpora loaded by an unprivileged process\n");
+  return 0;
+}
+
 /* Stop the supervisor (and with it every worker). Idempotent. */
 static void scanproc_sup_stop(void) {
   if (scanproc_sup_fd >= 0) {
@@ -3961,19 +4404,9 @@ static int scanproc_init(int want) {
     return 0;
   }
   if (avd_scan_procs_harden) {
-    const char *user = getenv("AVD_SCAN_PROCS_USER");
-    struct passwd *pw = getpwnam(user && *user ? user : "nobody");
-
-    if (!pw || pw->pw_uid == 0 || pw->pw_gid == 0) {
-      fprintf(stderr,
-              "avd: AVD_SCAN_PROCS_HARDEN=1 but user \"%s\" is missing or "
-              "is root - refusing to start scan workers\n",
-              user && *user ? user : "nobody");
-      return -1;
-    }
     memset(&hc, 0, sizeof(hc));
-    hc.uid = pw->pw_uid;
-    hc.gid = pw->pw_gid;
+    if (scanproc_harden_user(&hc.uid, &hc.gid) != 0)
+      return -1;
     /* RLIMIT_DATA caps what a compromised worker can allocate. If VmData
      * cannot be read there is no base to add the headroom to, and a worker
      * with no data cap must not report "hardened": refuse to start. */
@@ -3986,7 +4419,10 @@ static int scanproc_init(int want) {
               "data limit\n");
       return -1;
     }
-    hc.data_limit = vmdata + SCANPROC_DATA_HEADROOM_BYTES;
+    /* Rules still to be loaded (rules_img_load()) are not in VmData yet.
+     * libyara's buffers double as they grow, hence more than their size. */
+    hc.data_limit = vmdata + SCANPROC_DATA_HEADROOM_BYTES +
+                    3 * (rlim_t)rules_img_len;
     hcp = &hc;
   }
   scanprocs = calloc((size_t)want, sizeof(*scanprocs));
@@ -6422,8 +6858,9 @@ static void cmd_status(int fd) {
   write_all(fd, "COUNT 1\n", 8);
   snprintf(row, sizeof(row),
            "%ld\t%d\t%zu\t%zu\t%zu\t%d\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%zu\t%llu\t%lu\n",
-           (long)(time(NULL) - start_time), compiled_rules ? 1 : 0,
-           fuzzy_corpus_count, tlsh_corpus_count, qlen, avd_scan_threads,
+           (long)(time(NULL) - start_time), compiled_rules || rules_in_workers ? 1 : 0,
+           rules_in_workers ? rules_in_workers_fuzzy : fuzzy_corpus_count,
+           rules_in_workers ? rules_in_workers_tlsh : tlsh_corpus_count, qlen, avd_scan_threads,
            fan_allowed, fan_denied, fan_undecided, fan_overflows,
            m_total, m_malicious, m_unavailable, qpeak, m_lat_sum, m_lat_max);
   write_all(fd, row, strlen(row));
@@ -7994,19 +8431,27 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  if (load_rules(rules_dir) != 0) {
-    fprintf(stderr, "avd: failed to initialize YARA - aborting\n");
-    return 1;
-  }
+  /* Hardened mode leaves parsing them to an unprivileged process. */
+  if (avd_scan_procs_harden) {
+    if (rules_load_isolated(rules_dir, corpus_file, tlsh_corpus_file) != 0) {
+      fprintf(stderr, "avd: failed to load rules and corpora - aborting\n");
+      return 1;
+    }
+  } else {
+    if (load_rules(rules_dir) != 0) {
+      fprintf(stderr, "avd: failed to initialize YARA - aborting\n");
+      return 1;
+    }
 
-  if (load_fuzzy_corpus(corpus_file) != 0) {
-    fprintf(stderr, "avd: failed to initialize fuzzy corpus - aborting\n");
-    return 1;
-  }
+    if (load_fuzzy_corpus(corpus_file) != 0) {
+      fprintf(stderr, "avd: failed to initialize fuzzy corpus - aborting\n");
+      return 1;
+    }
 
-  if (load_tlsh_corpus(tlsh_corpus_file) != 0) {
-    fprintf(stderr, "avd: failed to initialize TLSH corpus - aborting\n");
-    return 1;
+    if (load_tlsh_corpus(tlsh_corpus_file) != 0) {
+      fprintf(stderr, "avd: failed to initialize TLSH corpus - aborting\n");
+      return 1;
+    }
   }
 
   if (avd_scan_procs_harden &&
@@ -8035,10 +8480,11 @@ int main(int argc, char **argv) {
 
   /* Rules and corpora are loaded, and no thread exists yet: the only
    * point at which forking scan workers is safe (they inherit the
-   * loaded state copy-on-write) and before the netlink socket exists,
-   * so no worker holds it. */
+   * loaded state, or in hardened mode the image to load it from) and
+   * before the netlink socket exists, so no worker holds it. */
   if (scanproc_init(avd_scan_procs) != 0)
     return 1;
+  rules_img_release();
   if (scanproc_selftest() != 0)
     return 1;
   scanproc_exit_on_sup_lost = true;

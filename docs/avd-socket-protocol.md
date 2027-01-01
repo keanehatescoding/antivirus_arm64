@@ -384,6 +384,26 @@ it gets there.
     attacker who runs code in avd: they can still replace root's files, or
     write another process's memory through `/proc/<pid>/mem`. It takes
     the rest of the kernel's interface away from them.
+  - *Rules and corpora are not parsed as root.* With
+    `AVD_SCAN_PROCS_HARDEN=1` a short-lived process (`avd-rules`) loads
+    them at start-up. It opens the rules directory, the rule files and the
+    two corpora while it is still root, so they may be readable by root
+    only, and then becomes `AVD_SCAN_PROCS_USER` with no capabilities and a
+    seccomp filter before it reads any of them. It hands back the compiled
+    rules and the accepted corpus entries in a sealed memory file and
+    exits; the log says `rules and corpora loaded by an unprivileged
+    process`. The daemon reads only the sizes and counts at its start, and
+    each worker loads the rest after giving up root itself. avd refuses to
+    start if the loader fails, is killed, or takes longer than 10 minutes,
+    or if a worker cannot load the result. What to know before turning it
+    on: a file named by a YARA `include` is opened while compiling, when
+    root is already gone, so it must be readable by `AVD_SCAN_PROCS_USER`;
+    and each worker holds its own copy of the rules, which were shared
+    before, so a large rule set costs its size once per worker. What it
+    does not do: a rule file that takes over the loader decides what the
+    workers load, so it can falsify verdicts and attack the workers, but
+    it gets no root, no network and no way to write files. Without
+    `AVD_SCAN_PROCS_HARDEN=1` the daemon parses them as root.
   - *The request is bounded - with caveats.* A request has
     `AVD_SCAN_TIMEOUT_SECS` from when it arrived (kernel-triggered) or
     started (the other paths). If no worker is free by then the scan
@@ -518,8 +538,8 @@ it gets there.
     the worker reports the snapshot freed; that notification releases it
     before the later fuzzy/TLSH stages, which need no snapshot. A failed
     worker's share is returned only once the process has actually exited.
-  - Workers still run as root in this version; this is the boundary the
-    privilege drop builds on (#102).
+  - Without `AVD_SCAN_PROCS_HARDEN=1` workers run as root, so the process
+    boundary alone contains crashes, not attackers (#102).
 - **`avd` must already be registered with the kernel module for the
   control socket to exist at all** - `main()` in `avd.c` still exits
   before starting the control socket if `genl_connect()`/
