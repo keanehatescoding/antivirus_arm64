@@ -1230,19 +1230,25 @@ static const struct proc_ops daemon_policy_proc_ops = {
 static struct proc_dir_entry *daemon_policy_proc_entry;
 
 /* The event=detected line of av_kill(). `ident` may be NULL: the line then
- * leaves out the dev/ino/size fields. */
-static void av_log_kill(struct pid *pid, const char *log_path,
-                        const char *type, const char *esc_reason,
-                        const struct av_file_identity *ident) {
+ * leaves out the dev/ino/size fields. The target field comes before the path:
+ * printk cuts a record off at 1024 bytes, and a path can be longer. */
+static void av_log_detection(struct pid *pid, const char *log_path,
+                             const char *type, const char *esc_reason,
+                             const struct av_file_identity *ident,
+                             bool killed) {
+  const char *action = killed ? "kill" : "none";
+  const char *target = killed ? "" : " target=exited";
+
   if (ident) {
-    pr_alert("kernel-av: event=detected action=kill type=%s "
+    pr_alert("kernel-av: event=detected action=%s%s type=%s "
              "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld\n",
-             type, log_path, esc_reason, pid_nr(pid), MAJOR(ident->dev),
-             MINOR(ident->dev), ident->ino, (long long)ident->size);
+             action, target, type, log_path, esc_reason, pid_nr(pid),
+             MAJOR(ident->dev), MINOR(ident->dev), ident->ino,
+             (long long)ident->size);
   } else {
-    pr_alert("kernel-av: event=detected action=kill type=%s "
+    pr_alert("kernel-av: event=detected action=%s%s type=%s "
              "path=\"%s\" reason=\"%s\" pid=%d\n",
-             type, log_path, esc_reason, pid_nr(pid));
+             action, target, type, log_path, esc_reason, pid_nr(pid));
   }
 }
 
@@ -1318,11 +1324,13 @@ static void av_kill(struct av_work *aw, const char *path, const char *type,
   /* kill_pid() signals the process, so it also works when the leader has
    * exited and other threads live on. */
   if (!leader) {
-    /* Gone already. */
+    /* The verdict came after the process was gone. What it ran is still
+     * worth a record, but not as a kill. */
+    av_log_detection(pid, log_path, type, esc_reason, ident, false);
   } else if (!unverified) {
     /* Logged before the signal, so the line is there by the time the
      * parent sees the process die. */
-    av_log_kill(pid, log_path, type, esc_reason, ident);
+    av_log_detection(pid, log_path, type, esc_reason, ident, true);
     kill_pid(pid, SIGKILL, 1);
   } else if (av_exec_superseded(aw, leader)) {
     pr_alert("kernel-av: event=suppressed action=none type=%s "
@@ -1332,9 +1340,11 @@ static void av_kill(struct av_work *aw, const char *path, const char *type,
     /* Signal first, log after: a console write can take milliseconds, and
      * here that would be time for another exec to commit between the check
      * and the kill. What remains is the few instructions between the two;
-     * closing that too would take exec_update_lock, which sleeps. */
-    kill_pid(pid, SIGKILL, 1);
-    av_log_kill(pid, log_path, type, esc_reason, ident);
+     * closing that too would take exec_update_lock, which sleeps. -ESRCH:
+     * the process was reaped in between, so this was not a kill. */
+    bool killed = kill_pid(pid, SIGKILL, 1) != -ESRCH;
+
+    av_log_detection(pid, log_path, type, esc_reason, ident, killed);
   }
   rcu_read_unlock();
 out:
@@ -2044,7 +2054,7 @@ static void schedule_openat_work(const char __user *user_filename, int dfd,
 
   ow->flags = flags;
   ow->pid = task_tgid_nr(current);
-  ow->target_pid = get_task_pid(current, PIDTYPE_PID);
+  ow->target_pid = get_pid(task_tgid(current));
   INIT_WORK(&ow->work, av_openat_work_fn);
   queue_work(av_wq, &ow->work);
 }
