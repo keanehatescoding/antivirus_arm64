@@ -169,7 +169,6 @@ BUILT_MODULE_NAME[0]="av"
 DEST_MODULE_LOCATION[0]="/kernel/drivers/misc"
 AUTOINSTALL="yes"
 MAKE[0]="make KDIR=\${kernel_source_dir}"
-CLEAN="make KDIR=\${kernel_source_dir} clean"
 EOF
 
 make -C userspace/av-gui install DESTDIR=%{buildroot} PREFIX=%{_prefix}

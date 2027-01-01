@@ -151,7 +151,7 @@ package_hyprav-dkms() {
   # `KDIR ?= /lib/modules/$(shell uname -r)/build` default would
   # silently build against the wrong kernel in that case. dkms sets
   # $kernel_source_dir/$kernelver as shell vars before evaluating
-  # these MAKE[]/CLEAN lines.
+  # the MAKE[] line.
   cat > "$_dkmsdir/dkms.conf" <<EOF
 PACKAGE_NAME="hyprav-av"
 PACKAGE_VERSION="$pkgver"
@@ -159,7 +159,6 @@ BUILT_MODULE_NAME[0]="av"
 DEST_MODULE_LOCATION[0]="/kernel/drivers/misc"
 AUTOINSTALL="yes"
 MAKE[0]="make KDIR=\${kernel_source_dir}"
-CLEAN="make KDIR=\${kernel_source_dir} clean"
 EOF
 
   install -Dm644 hyprav/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
