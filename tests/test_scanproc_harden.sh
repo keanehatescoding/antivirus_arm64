@@ -273,11 +273,14 @@ static int wait_alive(int want, int secs) {
   return alive_now() == want;
 }
 
-/* Kill an idle worker and wait for it to exit, leaving its slot as it is. */
+/* Kill an idle worker and wait for it to exit, leaving its slot as it is.
+ * A slot whose worker never started has pid 0: kill(0, ...) would hit our own
+ * process group. */
 static int kill_idle(int i) {
   struct pollfd pf = {.fd = scanprocs[i].pidfd, .events = POLLIN};
 
-  return kill(scanprocs[i].pid, SIGKILL) == 0 && poll(&pf, 1, 5000) == 1;
+  return scanprocs[i].pid > 0 && kill(scanprocs[i].pid, SIGKILL) == 0 &&
+         poll(&pf, 1, 5000) == 1;
 }
 
 /* Wait until every slot holds a live worker that is none of `old`. */
@@ -501,7 +504,9 @@ static int plain_main(char **argv) {
     return 2;
   load_fuzzy_corpus(argv[2]);
   load_tlsh_corpus(argv[3]);
-  bad += check("plain: scanproc_init() succeeds", scanproc_init(2) == 0);
+  /* Unhardened, it also succeeds with only some of the workers started. */
+  bad += check("plain: scanproc_init() starts both workers",
+               scanproc_init(2) == 0 && alive_now() == 2);
   if (bad || !scanprocs)
     return 1;
   bad += check("plain: idle workers killed before the scan",
