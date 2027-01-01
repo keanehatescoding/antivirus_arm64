@@ -328,8 +328,37 @@ it gets there.
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
     writes fail, so the logs are dropped); a compromised worker can `stat`
     paths that `nobody` may search, because the filter cannot see the path
-    given to `newfstatat`/`statx`; and the daemon itself still runs with
-    its full root capabilities.
+    given to `newfstatat`/`statx`.
+  - *The hardened daemon keeps only the capabilities it uses.* With
+    `AVD_SCAN_PROCS_HARDEN=1` avd itself stays uid 0 but reduces its
+    bounding, permitted and effective sets to eight capabilities and sets
+    `NO_NEW_PRIVS` (`userspace/avd/daemon_caps.h`, which says why each one
+    is kept): `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
+    `CAP_FOWNER` and `CAP_FSETID` (opening any file to scan it,
+    quarantining it and restoring it with its owner and mode; a set-gid
+    bit for a group avd is not in needs `CAP_FSETID`, and comes back only
+    if the restore's set-uid/set-gid checks above pass), `CAP_KILL`
+    (stopping workers that run as another user),
+    `CAP_NET_ADMIN` (every verdict sent to av.ko) and `CAP_SYS_PTRACE`
+    (the exec scan's `/proc/<pid>/exe` fallback). Everything else is gone
+    for good, including `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SETUID`,
+    `CAP_SETGID` and `CAP_SETPCAP`. Capabilities are per thread, so every
+    avd thread reduces itself as its first action and the main thread
+    does so once the fanotify exec gate (which needs `CAP_SYS_ADMIN` to
+    start) is up; the startup log says `capabilities reduced to 0x8103f`.
+    avd refuses to start if it could not do this later: it needs
+    `CAP_SETPCAP` unless the service manager's bounding set is already
+    within those eight. The supervisor is forked earlier and keeps full
+    root, since it must change each worker's uid. What this does not do:
+    the remaining capabilities still let avd read and replace any file,
+    so a compromised daemon can still plant something that root later
+    runs and is still close to root. `CAP_SYS_PTRACE` also lets it trace,
+    or write the memory of, any other process, including the supervisor
+    and everything else that runs as full root, and so act with the
+    capabilities it gave up. What it loses is the direct routes: its own
+    threads can no longer load a kernel module, mount, change uid or raise
+    their capabilities again. This limits what a bug in the daemon can do
+    by itself; it does not contain an attacker who runs code in it.
   - *The request is bounded - with caveats.* A request has
     `AVD_SCAN_TIMEOUT_SECS` from when it arrived (kernel-triggered) or
     started (the other paths). If no worker is free by then the scan
@@ -407,7 +436,8 @@ it gets there.
     avd then exits with status 1, which closes the gate and removes its
     marks, and `Restart=on-failure` starts it again. A hardened replacement that cannot be probed because
     retired workers still hold the snapshot budget is kept and probed
-    again for up to 30 s, not killed as faulty. Needs Linux 5.3+
+    again, not killed as faulty: up to 30 probes, one second apart, so 30 s
+    or more if the probes themselves are slow. Needs Linux 5.3+
     (`pidfd_open`).
   - *Before you set `AVD_SCAN_PROCS_HARDEN=1`.* Hardening isolates the
     parsers; it does not by itself block anything. A scan that gets no
