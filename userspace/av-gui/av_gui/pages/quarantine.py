@@ -71,6 +71,8 @@ class Page:
                 self.refresh()
             else:
                 self._toast(f"Restore failed: {(stderr or stdout).strip() or 'unknown error'}")
+                # A failed restore may still have moved the file out.
+                self.refresh()
         pkexec_helper.run_privileged(["quarantine", "restore", qid], done)
 
     def _on_delete(self, _button, qid):
