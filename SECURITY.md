@@ -24,7 +24,7 @@ When you report something, include the commit SHA you tested against
 
 **In scope:**
 
-- `av/` — the kernel module: kprobe hooks on execve/openat/unlink/rename and
+- `av/` — the kernel module: kprobe hooks on exec/open/unlink/rename and
   friends, signature matching, behavioral heuristics, and the netlink
   channel to `avd`
 - `userspace/avd/` — the root-privileged scanning/quarantine daemon and its
@@ -145,9 +145,9 @@ not oversights. A *new* way to defeat one of them is still very welcome:
   detected-and-killed rather than blocked — don't report that, but a way
   to defeat the *gate* on a mount it covers (or to evade it via a mount
   it does not cover) is very much in scope.
-- **arm64 only.** The open hook resolves `__arm64_sys_openat` by name and
-  handlers read arm64 registers, so the module will not build or load on
-  x86_64.
+- **arm64 only.** The hooks are chosen for what arm64 kernels allow to be
+  probed, and the self-delete check reads arm64 registers, so the module
+  will not build on x86_64.
 
 ## Reporting
 

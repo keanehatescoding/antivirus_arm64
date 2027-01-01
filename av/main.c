@@ -31,7 +31,8 @@
  *
  * v0.8.0 changes: behavioral heuristics (behavior.c), back on the
  * kernel side after several userspace-only milestones. Three new
- * kprobe hooks - openat, unlink, unlinkat - follow the SAME atomic-
+ * kprobe hooks - openat, unlink, unlinkat (all since replaced, see
+ * "Later still" below) - follow the SAME atomic-
  * context discipline as the execve hook: pre-handlers only copy a
  * path string (GFP_ATOMIC) and schedule work; all logic (sensitive-
  * path matching, sliding-window counting, self-delete comparison,
@@ -69,10 +70,11 @@
  * it directly - no copy from user memory, no path re-resolution, no
  * second open. See handler_pre_bprm_check() and av_work_fn().
  *
- * The unlink and rename hooks have moved off the syscall entry points
- * too, to the kernel's security_path_*() hooks (see "path hooks" below),
- * which also see io_uring and 32-bit calls. Only the open hook still
- * probes a syscall by name.
+ * The open, unlink and rename hooks have moved off the syscall entry
+ * points too (see "open hook" and "path hooks" below): they work on what
+ * the kernel resolved instead of the caller's string, and also see
+ * io_uring and 32-bit calls. No hook probes a syscall by name any more,
+ * and none reads user memory.
  *
  * Build:   make
  * Load:    sudo insmod av.ko
@@ -88,6 +90,7 @@
 #include <linux/compat.h> /* is_compat_task() */
 #include <linux/binfmts.h>
 #include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/crypto.h>
 #include <linux/dcache.h>
 #include <linux/delay.h>
@@ -103,7 +106,6 @@
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
-#include <linux/namei.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
@@ -114,7 +116,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
-#include <linux/uaccess.h>
+#include <linux/uaccess.h> /* copy_from_user() in the /proc handlers */
 #include <linux/version.h>
 #include <linux/workqueue.h>
 
@@ -259,7 +261,7 @@ MODULE_PARM_DESC(daemon_timeout_ms,
  * to. If a kernel ever has neither, av_init() fails rather than
  * loading a module that silently scans no execs at all.
  *
- * Unlike the openat hook below (which is registered by hardcoded
+ * Unlike the open hook below (which is registered by hardcoded
  * __arm64_sys_* symbol name),
  * neither candidate is arch-specific: the sister antivirus_x86-64
  * tree registers the identical probe. */
@@ -310,16 +312,9 @@ static struct kprobe kp_inode_rename = {
  * unregistering. */
 static bool kp_inode_unlink_on;
 static bool kp_inode_rename_on;
-static struct kprobe kp_openat = {
-    .symbol_name = "__arm64_sys_openat",
-};
-/* openat2() is a separate syscall, not a variant of openat() - without
- * its own kprobe every write-intent open through it bypasses both
- * write-open heuristics (sensitive-path writes and the rapid-write
- * counter) completely. */
-static struct kprobe kp_openat2 = {
-    .symbol_name = "do_sys_openat2",
-};
+/* Write-intent opens - see "open hook" below. */
+static struct kretprobe kr_open;
+static struct kretprobe kr_finish_open;
 /* Sensitive-path removal and rename tracking - see "path hooks" below. */
 static struct kprobe kp_path_unlink = {
     .symbol_name = "security_path_unlink",
@@ -333,12 +328,12 @@ static struct kprobe kp_path_rename = {
 
 static struct workqueue_struct *av_wq;
 
-/* Bound on struct av_work / av_openat_work / av_unlink_work /
+/* Bound on struct av_work / av_open_work / av_remove_work /
  * av_rename_work allocations currently in flight - kmalloc'd by a
- * kprobe *_pre handler in atomic context, not yet kfree'd by the
+ * probe handler in atomic context, not yet kfree'd by the
  * matching *_work_fn() once it runs on av_wq. Each of these structs
  * carries one or two PATH_MAX buffers, so with no cap here a fast
- * unlink/rename/openat storm (rm -rf on a big tree, a git checkout,
+ * unlink/rename/open storm (rm -rf on a big tree, a git checkout,
  * a container build, or an attacker's own loop) queues an unbounded
  * number of GFP_ATOMIC allocations - gigabytes off the atomic
  * reserves - before a single item is drained by the workqueue.
@@ -354,13 +349,13 @@ static struct workqueue_struct *av_wq;
  * set at insmod/modprobe.d time, validated in av_init(). The lower
  * bound keeps this strictly above AV_EXEC_RESERVED_WORK below - at or
  * below it the non-exec cap (full budget minus the exec reservation)
- * would be zero or negative and every openat/unlink/rename event would
+ * would be zero or negative and every open/unlink/rename event would
  * be dropped unconditionally. */
 static int av_max_inflight_work = AV_MAX_INFLIGHT_WORK_DEFAULT;
 module_param(av_max_inflight_work, int, 0444);
 MODULE_PARM_DESC(av_max_inflight_work,
                  "max in-flight kprobe work allocations before handlers fail open (default 4096, within [1024, 65536] and above AV_EXEC_RESERVED_WORK (512), otherwise reset to the default at load)");
-/* Slots reserved exclusively for the exec hook: openat and the
+/* Slots reserved exclusively for the exec hook: open and the
  * unlink/rmdir/rename path hooks are capped at
  * (av_max_inflight_work - AV_EXEC_RESERVED_WORK) via
  * av_work_admit_nonexec() below, so a burst of those (e.g. `rm -rf`
@@ -444,7 +439,7 @@ static inline bool av_work_admit(void) {
   return av_work_admit_capped((unsigned int)av_max_inflight_work);
 }
 
-/* Same contract as av_work_admit(), for the non-exec hooks (openat
+/* Same contract as av_work_admit(), for the non-exec hooks (open
  * and unlink/rmdir/rename) - capped short of the
  * full budget so those always leave AV_EXEC_RESERVED_WORK slots for
  * exec detection. */
@@ -455,205 +450,6 @@ static inline bool av_work_admit_nonexec(void) {
 
 static inline void av_work_release(void) {
   atomic_dec(&av_inflight_work);
-}
-
-/* Resolves a syscall's `dfd` argument into a struct path suitable as
- * the base for a later relative-path lookup. Callable from ATOMIC
- * (kprobe) context: AT_FDCWD is by far the common case (plain
- * openat/unlink/rename with no real base fd) and just reuses the same
- * cwd capture; a real fd only needs fget_raw() to look up the
- * descriptor table entry and bump its refcount - no I/O, no sleeping,
- * same atomic-safety class as get_fs_pwd(). Uses fget_raw()/fput()
- * rather than the newer fdget_raw()/fdput() struct-fd pair: the latter
- * isn't EXPORT_SYMBOL'd for out-of-tree modules on every kernel (it
- * modpost-failed as an undefined symbol on 7.1.6-cachyos), while
- * fget_raw() is the long-standing exported entry point for exactly
- * this "look up a file by fd, take a real reference" use case - same
- * underlying RCU/refcount lookup, just a plain struct file* instead of
- * struct fd. This is the fix for the
- * dfd-ignored evasion: openat(fd_for_/etc, "shadow", ...) previously
- * reached behavior.c as bare "shadow", which trivially bypassed every
- * sensitive-path check. `out` is populated with a path reference the
- * caller must path_put() - released in each work_fn's cleanup, same
- * lifetime discipline for every hook that uses it. Returns false
- * (nothing to put) if dfd is a real fd but doesn't resolve to an open
- * file - e.g. a bogus/already-closed fd racing the syscall itself. */
-static bool resolve_dfd_path(int dfd, struct path *out) {
-  if (dfd == AT_FDCWD) {
-    get_fs_pwd(current->fs, out);
-    return true;
-  }
-
-  {
-    struct file *f = fget_raw(dfd);
-
-    if (!f)
-      return false;
-
-    *out = f->f_path;
-    path_get(out);
-    fput(f);
-  }
-
-  return true;
-}
-/* Lexically collapses "." / ".." components and duplicate '/'
- * separators in `path` (which must already start with '/'), rewriting
- * it in place. Pure string manipulation - matches what the shell/
- * kernel do lexically, not a filesystem operation: by the time
- * resolve_absolute_path() calls this the target may not exist yet
- * (an O_CREAT openat target) or may be a symlink, so this
- * deliberately never touches the filesystem or resolves symlinks. Its only job is making two
- * differently-spelled-but-lexically-identical paths (e.g.
- * "/cwd/./foo" and "/cwd/foo") compare equal via strcmp() - see the
- * prefix/substring matching referenced in resolve_absolute_path()'s
- * comment below,
- * which this now actually delivers on. A ".." that would walk above
- * the leading "/" is dropped rather than treated as an error - same
- * as normal path semantics ("/.." collapses to "/"). On allocation
- * failure, leaves `path` as the unnormalized (pre-fix) string rather
- * than crashing or truncating it. */
-static void normalize_abs_path(char *path, size_t path_len) {
-  char *stack[128];
-  int depth = 0;
-  char *tmp, *saveptr, *tok;
-  bool overflowed = false;
-
-  tmp = kstrdup(path, GFP_KERNEL);
-  if (!tmp)
-    return;
-
-  saveptr = tmp;
-  while ((tok = strsep(&saveptr, "/")) != NULL) {
-    if (tok[0] == '\0' || (tok[0] == '.' && tok[1] == '\0'))
-      continue;
-    if (tok[0] == '.' && tok[1] == '.' && tok[2] == '\0') {
-      if (depth > 0)
-        depth--;
-      continue;
-    }
-    if (depth < ARRAY_SIZE(stack)) {
-      stack[depth++] = tok;
-    } else {
-      /* Path has more components than we can track. Silently
-       * dropping the excess would collapse two genuinely different
-       * deep paths onto the same normalized string (e.g. two
-       * distinct files under a shared >128-component prefix), which
-       * downstream path checks (sensitive-path, rename/write-open
-       * dedup) compare by string. Bail out instead of producing a
-       * lossy, potentially colliding result - leave `path` untouched
-       * (still the original, un-normalized string) so callers compare
-       * the real path rather than a truncated stand-in. */
-      overflowed = true;
-      break;
-    }
-  }
-
-  if (overflowed) {
-    kfree(tmp);
-    return;
-  }
-
-  path[0] = '\0';
-  if (depth == 0)
-    strlcat(path, "/", path_len);
-  for (int i = 0; i < depth; i++) {
-    strlcat(path, "/", path_len);
-    strlcat(path, stack[i], path_len);
-  }
-
-  kfree(tmp);
-}
-
-/* Resolves `path` into a NUL-terminated absolute path string written
- * into `out` (capacity out_len), using `base` (captured by
- * resolve_dfd_path() above, in atomic context, back when `path` was
- * still meaningful relative to the calling process) when `path` itself
- * isn't already absolute. Must run from SLEEPABLE context - d_path()
- * can be called under most locks but the whole point here is to be
- * called from the workqueue, consistent with every other non-atomic-
- * safe operation in this file.
- *
- * Deliberately does NOT use vfs_path_lookup()/full canonicalization:
- * rename's newpath and an O_CREAT openat target may not exist yet,
- * and unlink's target may be a symlink we must NOT follow. (The exec
- * hook does not come through here at all - it has the kernel's own
- * resolved struct file and d_path()s that directly, see
- * av_work_fn().) Instead this resolves only the base directory (dfd)
- * to its absolute path via d_path() and string-concatenates the
- * (still possibly containing "." / ".." components) relative
- * remainder onto it. That's sufficient for behavior.c's prefix/
- * substring matching once normalize_abs_path() (below) collapses
- * those components - lexical
- * normalization only, not a canonical realpath() (no symlink
- * resolution, no filesystem access to confirm anything exists). On any
- * failure this falls back to copying `path` through unresolved rather
- * than dropping the event - a degraded (pre-fix) check on this one
- * call is better than silently skipping it. */
-static void resolve_absolute_path(const char *path, const struct path *base,
-                                  char *out, size_t out_len) {
-  char *tmp;
-  char *dirpath;
-
-  if (path[0] == '/') {
-    strscpy(out, path, out_len);
-    normalize_abs_path(out, out_len);
-    return;
-  }
-
-  tmp = kmalloc(PATH_MAX, GFP_KERNEL);
-  if (!tmp) {
-    strscpy(out, path, out_len);
-    return;
-  }
-
-  dirpath = d_path(base, tmp, PATH_MAX);
-  if (IS_ERR(dirpath))
-    strscpy(out, path, out_len);
-  else {
-    /* snprintf()'s return value is how many bytes WOULD have been
-     * written absent truncation - checking it against out_len catches
-     * silent truncation the assignment-and-move-on version above
-     * couldn't. Two distinct, deeply-nested files whose combined
-     * dirpath+path exceeds out_len would otherwise truncate to the
-     * identical string, which any strcmp() on this output would
-     * then treat as the same file -
-     * same lossy-result-is-dangerous reasoning as normalize_abs_path()'s
-     * own >128-component bail-out above. Falling back to the
-     * unresolved relative path (not absolute, but not truncated
-     * either) matches this function's existing degraded-not-dropped
-     * fallback stance for the d_path() failure case just above - it
-     * doesn't fully rule out a collision between two different
-     * fallback results. (Self-delete correlation, the one caller that
-     * used to compare two of these with strcmp(), now matches on the
-     * resolved dentry instead - see struct av_exec_ident in
-     * behavior.c.)
-     *
-     * Known, accepted tradeoff: classify_path() in behavior.c
-     * also runs against this output, and its "/boot/" prefix check
-     * (and, in practice, its "/etc/passwd"-shaped substring checks
-     * too, whenever the sensitive directory context lived in `dirpath`
-     * rather than the trailing `path` component - the common shape
-     * for this overflow case, e.g. a deeply nested ~/.ssh/... tree)
-     * can no longer fire once `dirpath` is discarded here. Before this
-     * truncation guard existed, the (collision-prone) truncated-but-
-     * still-absolute result could still trigger that detection if the
-     * sensitive segment survived truncation. There's no single output
-     * string that's simultaneously safe for strcmp()-based identity
-     * comparison AND guaranteed to retain sensitive-path context once
-     * `dirpath` no longer fits - collision-safety was judged worth
-     * more than sensitive-path recall in this narrow (approaching
-     * PATH_MAX nesting depth), rarely-hit fallback, not a change made
-     * without noticing the cost. */
-    int need = snprintf(out, out_len, "%s/%s", dirpath, path);
-
-    if (need < 0 || (size_t)need >= out_len)
-      strscpy(out, path, out_len);
-    else
-      normalize_abs_path(out, out_len);
-  }
-
-  kfree(tmp);
 }
 
 struct av_work {
@@ -668,7 +464,7 @@ struct av_work {
                              * av_exec_superseded(); the kill goes to
                              * target_pid. */
   pid_t tgid;      /* thread-group (process) ID - see the tgid-vs-pid note
-                    * on av_openat_work below; captured here so
+                    * on av_open_work below; captured here so
                     * av_behavior_record_exec() keys behavior state by
                     * process rather than by the individual thread that
                     * happened to call execve(). */
@@ -1934,187 +1730,6 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
   return 0;
 }
 
-/* ---- openat: write-intent open tracking (rapid modification +
- * sensitive-path-write heuristics) ---- */
-
-struct av_openat_work {
-  struct work_struct work;
-  struct pid *target_pid;
-  pid_t pid; /* actually the tgid (thread-group/process ID), not the
-              * calling thread's individual pid - see task_tgid_nr()
-              * below. behavior.c's tracking table is keyed by this
-              * value, and current->pid is the kernel's per-THREAD
-              * id: keying by it let a multi-threaded process evade
-              * the rapid-write-open threshold by simply spreading
-              * writes across threads, since each thread got its own
-              * independent counter. */
-  int flags;
-  struct path base; /* dfd resolved to a struct path at kprobe time -
-                     * see resolve_dfd_path(). `path` below is
-                     * resolved against THIS in av_openat_work_fn(),
-                     * not against whatever cwd the workqueue thread
-                     * happens to have - same reasoning as av_work's
-                     * pwd field. Released via path_put() in
-                     * av_openat_work_fn()'s cleanup. */
-  char path[PATH_MAX];
-};
-
-static void av_openat_work_fn(struct work_struct *w) {
-  struct av_openat_work *ow = container_of(w, struct av_openat_work, work);
-  char *abs_path = kmalloc(PATH_MAX, GFP_KERNEL);
-
-  if (!abs_path) {
-    path_put(&ow->base);
-    put_pid(ow->target_pid);
-    kfree(ow);
-    av_work_release();
-    return;
-  }
-
-  resolve_absolute_path(ow->path, &ow->base, abs_path, PATH_MAX);
-  av_behavior_check_openat(ow->pid, abs_path, ow->flags, ow->target_pid);
-
-  kfree(abs_path);
-  path_put(&ow->base);
-  put_pid(ow->target_pid);
-  kfree(ow);
-  av_work_release();
-}
-
-/* openat(int dfd, const char *filename, int flags, umode_t mode) - on
- * the arm64 syscall ABI, dfd is the FIRST argument (regs->regs[0]) and
- * filename is the SECOND (regs->regs[1]), unlike execve where the
- * filename is the first (regs->regs[0]). Getting this register mapping
- * wrong is a silent, hard-to-notice bug (you'd just never see openat events, no
- * crash) - verify with a kprobe_log-style dmesg print if this hook
- * seems to never fire.
- *
- * dfd is now captured and resolved (resolve_dfd_path()) rather than
- * ignored: a bare filename is only ever cwd-relative when dfd ==
- * AT_FDCWD - openat(fd_for_some_other_dir, "shadow", ...) is relative
- * to THAT fd's directory, and treating it as cwd-relative (or, as
- * before this fix, not resolving it at all) let a caller reach
- * /etc/shadow while behavior.c only ever saw the bare string
- * "shadow". */
-static void schedule_openat_work(const char __user *user_filename, int dfd,
-                                 int flags) {
-  struct av_openat_work *ow;
-  struct path base;
-
-  if (!user_filename)
-    return;
-
-  /* Skip the allocation/copy entirely for read-only opens - this is
-   * the overwhelming majority of opens on a normal system, and
-   * filtering here (still atomic-safe - just an integer test) avoids
-   * scheduling work for events behavior.c would discard anyway. */
-  if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
-    return;
-
-  /* Resolve dfd before allocating/copying anything else. An invalid dfd
-   * normally means there's nothing useful to queue work for - but Linux
-   * ignores dfd entirely for an absolute, unscoped pathname (dfd only
-   * matters for relative paths), so such an
-   * open can still succeed and must not be dropped. Provide a referenced
-   * cwd base (compatible with the worker's unconditional path_put()) in
-   * that case; relative/scoped paths still require a real dfd. */
-  if (!resolve_dfd_path(dfd, &base)) {
-    char first = '\0';
-
-    if (get_user(first, user_filename))
-      return;
-    if (first != '/')
-      return;
-    get_fs_pwd(current->fs, &base);
-  }
-
-  if (!av_work_admit_nonexec()) {
-    path_put(&base);
-    return;
-  }
-
-  ow = kmalloc(sizeof(*ow), GFP_ATOMIC);
-  if (!ow) {
-    path_put(&base);
-    av_work_release();
-    return;
-  }
-  ow->base = base;
-
-  {
-    ssize_t path_len = strncpy_from_user(ow->path, user_filename, PATH_MAX);
-
-    if (path_len <= 0 || path_len >= PATH_MAX) {
-      path_put(&ow->base);
-      kfree(ow);
-      av_work_release();
-      return;
-    }
-  }
-
-  ow->flags = flags;
-  ow->pid = task_tgid_nr(current);
-  ow->target_pid = get_pid(task_tgid(current));
-  INIT_WORK(&ow->work, av_openat_work_fn);
-  queue_work(av_wq, &ow->work);
-}
-
-static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
-  const struct pt_regs *real_regs = (struct pt_regs *)regs->regs[0];
-
-  if (!real_regs)
-    return 0;
-
-  schedule_openat_work((const char __user *)real_regs->regs[1],
-                       (int)real_regs->regs[0], (int)real_regs->regs[2]);
-
-  return 0;
-}
-
-/* The UAPI struct open_how (include/uapi/linux/openat2.h) - laid out
- * here rather than #include'd because only the kernel-internal copy of
- * that header is guaranteed to exist across the build matrix, while
- * this file needs nothing from it beyond the fixed field order. */
-struct av_open_how {
-  u64 flags;
-  u64 mode;
-  u64 resolve;
-};
-
-/* openat2 is hooked at do_sys_openat2() rather than the arm64 syscall
- * wrapper: by that point the kernel has already copied the caller's
- * struct open_how into kernel-owned memory via copy_struct_from_user(),
- * so the handler reads a kernel pointer (no user-memory faults) and
- * observes the same flags the kernel acts on. `size` validation happens
- * in the wrapper, so a too-small how never reaches this hook. Only the
- * low 32 bits of how->flags can ever hold an O_* bit; the upper half
- * carries openat2-only open flags (e.g. OPENAT2_REGULAR), which the
- * heuristics do not key on - exactly matching how the openat hook reads
- * its `int flags` argument. */
-/* cppcheck-suppress constParameterCallback */
-static int handler_pre_openat2(struct kprobe *p, struct pt_regs *regs) {
-  int dfd = (int)regs->regs[0];
-  const char __user *user_filename = (const char __user *)regs->regs[1];
-  const struct av_open_how *how = (const struct av_open_how *)regs->regs[2];
-  struct av_open_how khow;
-
-  /* do_sys_openat2() is reached only after the syscall wrapper has
-   * successfully copied the caller's struct open_how into kernel-owned
-   * memory, so `how` points at that kernel copy rather than userspace -
-   * read it directly (no copy_from_user / user-fault handling) and
-   * observe the same flags the kernel will act on. */
-  if (!user_filename || !how)
-    return 0;
-
-  memset(&khow, 0, sizeof(khow));
-  if (copy_from_kernel_nofault(&khow, how, sizeof(khow)))
-    return 0;
-
-  schedule_openat_work(user_filename, dfd, (int)khow.flags);
-
-  return 0;
-}
-
 /* ---- path hooks: sensitive-path removal, and rename tracking ----
  *
  * security_path_unlink/rmdir(dir, dentry) and security_path_rename(
@@ -2243,6 +1858,275 @@ static char *av_look_above_chroot(const struct dentry *dentry,
   }
   memmove(buf, p, strlen(p) + 1);
   return buf;
+}
+
+/* ---- open hook: write-intent opens (rapid modification + sensitive-path
+ * write heuristics) ----
+ *
+ * Kretprobes on the two functions through which every open by path that
+ * ends in a file goes:
+ *   - vfs_open(path, file): the ordinary case. Linux 7.4 sends ordinary
+ *     opens through vfs_open_consume(path, file) instead, so that one is
+ *     preferred where it exists.
+ *   - finish_open(file, dentry, ...): filesystems that look up and open in
+ *     one step (FUSE, NFS, 9p, ...), and O_TMPFILE.
+ * (security_file_open(), which the sister antivirus_x86-64 tree uses, sees
+ * both at once, but on arm64 it has a static-call branch at offset 0 and
+ * cannot be probed - see av_exec_hook_candidates above.)
+ *
+ * They replace kprobes on __arm64_sys_openat and do_sys_openat2, which had
+ * the holes listed under "path hooks" above, and one more: they counted
+ * opens that the kernel went on to refuse.
+ *
+ * The flags are read on entry, because a successful open clears O_CREAT,
+ * O_EXCL and O_TRUNC. Everything else happens on return, once the file has
+ * been opened. (The kernel can still fail the call after that, if O_TRUNC
+ * was given and truncating is refused. That counts all the same: the caller
+ * was let into the file for writing.) The file cannot go away before that, since the
+ * caller holds it. No reference is held in between: unregistering a
+ * kretprobe drops the calls in progress without running their return
+ * handler, and an open can block for as long as a FUSE server likes. */
+
+struct av_open_data {
+  const struct file *file; /* borrowed, see above */
+};
+
+/* Calls in progress that can be tracked at once, per probe. Only opens with
+ * write intent hold a slot while they run. Past this, opens go unseen and
+ * are counted in av_open_missed. */
+#define AV_OPEN_MAXACTIVE 4096
+
+static atomic_t av_open_hits = ATOMIC_INIT(0);
+module_param_cb(av_open_hits, &av_path_hits_ops, &av_open_hits, 0444);
+MODULE_PARM_DESC(av_open_hits, "Times the open hook fired (read-only)");
+
+static int av_open_missed_get(char *buffer, const struct kernel_param *kp) {
+  return sysfs_emit(buffer, "%lu\n",
+                    (unsigned long)READ_ONCE(kr_open.nmissed) +
+                        (unsigned long)READ_ONCE(kr_finish_open.nmissed));
+}
+static const struct kernel_param_ops av_open_missed_ops = {
+    .get = av_open_missed_get,
+};
+module_param_cb(av_open_missed, &av_open_missed_ops, NULL, 0444);
+MODULE_PARM_DESC(av_open_missed,
+                 "Opens not checked because too many were in progress "
+                 "(read-only)");
+
+struct av_open_work {
+  struct work_struct work;
+  struct pid *target_pid; /* the thread group, as in av_remove_work */
+  pid_t pid; /* actually the tgid (thread-group/process ID), not the
+              * calling thread's individual pid. behavior.c's tracking
+              * table is keyed by this value: keying by thread let a
+              * multi-threaded process evade the rapid-write threshold by
+              * spreading its writes across threads. */
+  struct path file; /* pinned only if `late`; released by the worker */
+  bool late;        /* av_task_is_chrooted(): render from outside too */
+  char *outside;    /* av_look_above_chroot() result, freed by the worker */
+  char path[PATH_MAX];
+};
+
+/* Renders an opened file's path into `out` (PATH_MAX bytes). As in
+ * av_render_dir(), a path that is too long becomes "?/name". */
+static void av_render_file(const struct path *file, char *out) {
+  const char *p = d_path(file, out, PATH_MAX);
+
+  if (IS_ERR(p))
+    snprintf(out, PATH_MAX, "?/%pd", file->dentry);
+  else
+    memmove(out, p, strlen(p) + 1);
+}
+
+static void av_open_work_fn(struct work_struct *w) {
+  struct av_open_work *ow = container_of(w, struct av_open_work, work);
+
+  if (ow->late) {
+    /* A name the hook already found to be sensitive stays as it was. */
+    if (!ow->outside) {
+      ow->outside = kmalloc(PATH_MAX, GFP_KERNEL);
+      if (ow->outside)
+        av_render_file(&ow->file, ow->outside);
+    }
+    path_put(&ow->file);
+  }
+  av_behavior_check_open(ow->pid, ow->path, ow->outside, ow->target_pid);
+
+  kfree(ow->outside);
+  put_pid(ow->target_pid);
+  kfree(ow);
+  av_work_release();
+}
+
+/* Whether to watch this call to its return: 0 if so, 1 if not (the
+ * kretprobe convention). `dentry` is what is being opened. */
+static int av_open_entry(struct kretprobe_instance *ri,
+                         const struct file *file, struct dentry *dentry) {
+  struct av_open_data *data = (struct av_open_data *)ri->data;
+
+  atomic_inc(&av_open_hits);
+  if (!file || !dentry || (current->flags & PF_KTHREAD))
+    return 1;
+  /* The overwhelming majority of opens are read-only. */
+  if ((file->f_flags & O_PATH) ||
+      !(file->f_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
+    return 1;
+  /* overlayfs opens a second file behind each of its own. */
+  if (file->f_mode & FMODE_BACKING)
+    return 1;
+  /* Pipes, sockets and devices are not files being modified, and opening a
+   * FIFO blocks until somebody opens the other end. */
+  if (d_is_positive(dentry) && !d_is_reg(dentry))
+    return 1;
+  data->file = file;
+  return 0;
+}
+
+/* dentry_open() goes through vfs_open() too. The kernel uses it for files
+ * the caller did not ask to open: eCryptfs opens the file underneath for
+ * writing even when the caller is reading, overlayfs opens a temporary file
+ * to copy one up, and a POSIX message queue is a file inside. Counting those
+ * could kill a program for a bulk change it did not make. (vfs_open_consume()
+ * is not called from there.)
+ *
+ * They are told apart by the return address, which av_open_hook_init() finds
+ * out by calling dentry_open() itself. 0: not known, nothing is left out. */
+static unsigned long av_dentry_open_ret;
+static const struct task_struct *av_open_learner;
+static unsigned long av_open_learned;
+
+static int av_vfs_open_entry(struct kretprobe_instance *ri,
+                             struct pt_regs *regs) {
+  const struct path *path =
+      (const struct path *)regs_get_kernel_argument(regs, 0);
+  unsigned long ret_addr = procedure_link_pointer(regs);
+  unsigned long skip = READ_ONCE(av_dentry_open_ret);
+
+  /* Only the first open of each call: on overlayfs it opens a second file,
+   * through dentry_open(), before it returns. */
+  if (READ_ONCE(av_open_learner) == current && !READ_ONCE(av_open_learned))
+    WRITE_ONCE(av_open_learned, ret_addr);
+  if (skip && ret_addr == skip) {
+    atomic_inc(&av_open_hits);
+    return 1;
+  }
+  return av_open_entry(ri,
+                       (const struct file *)regs_get_kernel_argument(regs, 1),
+                       path ? path->dentry : NULL);
+}
+
+static int av_finish_open_entry(struct kretprobe_instance *ri,
+                                struct pt_regs *regs) {
+  return av_open_entry(ri,
+                       (const struct file *)regs_get_kernel_argument(regs, 0),
+                       (struct dentry *)regs_get_kernel_argument(regs, 1));
+}
+
+/* cppcheck-suppress constParameterCallback */
+static int av_open_return(struct kretprobe_instance *ri,
+                          struct pt_regs *regs) {
+  const struct av_open_data *data = (const struct av_open_data *)ri->data;
+  const struct path *path = &data->file->f_path;
+  struct av_open_work *ow;
+
+  if ((int)regs_return_value(regs) != 0)
+    return 0;
+  /* A file without a name: O_TMPFILE, or already deleted. Every temporary
+   * file has a path of its own ("/tmp/#123 (deleted)"), which would count
+   * towards the rapid-write check. */
+  if (d_unhashed(path->dentry) && !file_inode(data->file)->i_nlink)
+    return 0;
+  if (!av_work_admit_nonexec())
+    return 0;
+  ow = kmalloc(sizeof(*ow), GFP_ATOMIC);
+  if (!ow) {
+    av_work_release();
+    return 0;
+  }
+  ow->late = av_task_is_chrooted();
+  av_render_file(path, ow->path);
+  ow->late |= av_task_is_chrooted();
+  ow->outside = NULL;
+  if (ow->late) {
+    ow->outside = av_look_above_chroot(path->dentry, ow->path);
+    ow->file = *path;
+    path_get(&ow->file);
+  }
+  ow->pid = task_tgid_nr(current);
+  ow->target_pid = get_pid(task_tgid(current));
+  INIT_WORK(&ow->work, av_open_work_fn);
+  queue_work(av_wq, &ow->work);
+  return 0;
+}
+
+static int __init av_open_hook_register(struct kretprobe *kr,
+                                        const char *symbol,
+                                        kretprobe_handler_t entry) {
+  memset(kr, 0, sizeof(*kr)); /* a failed attempt leaves fields set */
+  kr->kp.symbol_name = symbol;
+  kr->entry_handler = entry;
+  kr->handler = av_open_return;
+  kr->data_size = sizeof(struct av_open_data);
+  kr->maxactive = AV_OPEN_MAXACTIVE;
+  return register_kretprobe(kr);
+}
+
+static int __init av_open_hook_init(void) {
+  const char *symbol = "vfs_open_consume";
+  unsigned long by_path, by_dentry;
+  struct file *f, *f2;
+  int hits, ret;
+
+  ret = av_open_hook_register(&kr_open, symbol, av_vfs_open_entry);
+  if (ret == -ENOENT) { /* before 7.4 */
+    symbol = "vfs_open";
+    ret = av_open_hook_register(&kr_open, symbol, av_vfs_open_entry);
+  }
+  if (ret < 0) {
+    pr_err("kernel-av: register_kretprobe(%s) failed: %d\n", symbol, ret);
+    return ret;
+  }
+  ret = av_open_hook_register(&kr_finish_open, "finish_open",
+                              av_finish_open_entry);
+  if (ret < 0) {
+    pr_err("kernel-av: register_kretprobe(finish_open) failed: %d\n", ret);
+    unregister_kretprobe(&kr_open);
+    return ret;
+  }
+
+  /* A probe can register and still never fire: the compiler may have
+   * inlined the function, or a later kernel may stop calling it. */
+  hits = atomic_read(&av_open_hits);
+  WRITE_ONCE(av_open_learner, current);
+  f = filp_open("/", O_RDONLY | O_DIRECTORY, 0);
+  if (IS_ERR(f)) {
+    WRITE_ONCE(av_open_learner, NULL);
+    pr_warn("kernel-av: could not test the open hook: %ld\n", PTR_ERR(f));
+    return 0;
+  }
+  by_path = xchg(&av_open_learned, 0);
+  f2 = dentry_open(&f->f_path, O_RDONLY | O_DIRECTORY, current_cred());
+  by_dentry = READ_ONCE(av_open_learned);
+  WRITE_ONCE(av_open_learner, NULL);
+  if (!IS_ERR(f2))
+    fput(f2);
+  filp_close(f, NULL);
+  /* The two are equal if another tracer has put its own return address in
+   * place of the real one. Skipping that would skip every open. */
+  if (by_path && by_dentry != by_path)
+    WRITE_ONCE(av_dentry_open_ret, by_dentry);
+  if (atomic_read(&av_open_hits) == hits)
+    pr_err("kernel-av: the probe on %s never fires on this kernel - writes "
+           "to sensitive files and bulk file changes are NOT detected\n",
+           symbol);
+  else
+    pr_info("kernel-av: open hook registered on %s\n", symbol);
+  return 0;
+}
+
+static void av_open_hook_exit(void) {
+  unregister_kretprobe(&kr_finish_open);
+  unregister_kretprobe(&kr_open);
 }
 
 struct av_remove_work {
@@ -2671,26 +2555,16 @@ static int __init av_init(void) {
   }
   pr_info("kernel-av: exec hook registered on %s\n", kp_bprm_check.symbol_name);
 
-  kp_openat.pre_handler = handler_pre_openat;
-  ret = register_kprobe(&kp_openat);
-  if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(openat) failed: %d\n", ret);
+  ret = av_open_hook_init();
+  if (ret < 0)
     goto err_kp_bprm_check;
-  }
-
-  kp_openat2.pre_handler = handler_pre_openat2;
-  ret = register_kprobe(&kp_openat2);
-  if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(openat2) failed: %d\n", ret);
-    goto err_kp_openat;
-  }
 
   kp_path_unlink.pre_handler = handler_pre_path_unlink;
   ret = register_kprobe(&kp_path_unlink);
   if (ret < 0) {
     pr_err("kernel-av: register_kprobe(security_path_unlink) failed: %d\n",
            ret);
-    goto err_kp_openat2;
+    goto err_open_hook;
   }
 
   kp_path_rmdir.pre_handler = handler_pre_path_rmdir;
@@ -2743,10 +2617,8 @@ err_kp_path_rmdir:
   unregister_kprobe(&kp_path_rmdir);
 err_kp_path_unlink:
   unregister_kprobe(&kp_path_unlink);
-err_kp_openat2:
-  unregister_kprobe(&kp_openat2);
-err_kp_openat:
-  unregister_kprobe(&kp_openat);
+err_open_hook:
+  av_open_hook_exit();
 err_kp_bprm_check:
   unregister_kprobe(&kp_bprm_check);
 err_netlink:
@@ -2777,8 +2649,7 @@ static void __exit av_exit(void) {
   unregister_kprobe(&kp_path_rename);
   unregister_kprobe(&kp_path_rmdir);
   unregister_kprobe(&kp_path_unlink);
-  unregister_kprobe(&kp_openat2);
-  unregister_kprobe(&kp_openat);
+  av_open_hook_exit();
   unregister_kprobe(&kp_bprm_check);
   /* destroy_workqueue() flushes all pending work first, so no work
    * item can run against unloaded module .text after this returns. */
