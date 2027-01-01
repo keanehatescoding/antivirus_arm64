@@ -159,6 +159,18 @@ printf 'include "%s"\nrule User { condition: Base }\n' "$DIR/inc/base.inc" > "$D
 broken bad.yar Bad
 load "a rule that needs another one survives a broken neighbour" "Base User"
 
+# The same across two files, which works when the one that is needed comes
+# first in the directory. That order is the file system's choice, so make the
+# files and then see which is which.
+newdir across
+broken bad.yar Bad
+: > "$DIR/one.yar"
+: > "$DIR/two.yar"
+{ read -r FIRST; read -r SECOND; } < <(find "$DIR" -name '*o*.yar')
+echo 'rule Base { condition: false }' > "$FIRST"
+echo 'rule User { condition: Base }' > "$SECOND"
+load "a rule that needs a rule in another file survives a broken neighbour" "Base User"
+
 newdir unreadable
 good a.yar A
 ln -s "$DIR/missing" "$DIR/gone.yar"
@@ -179,18 +191,20 @@ else
     fail "missing rules directory: exit status $RC"
 fi
 
-# The whole daemon, up to the netlink step that needs the kernel module.
-# With the module loaded it would go on and run, hence the time limit.
+# The whole daemon. Registering with the kernel module comes after loading, so
+# whatever that step says shows that avd got there. Without the module avd
+# then exits; with it, avd goes on until the time limit.
 DIR="$BUILD_DIR/one"
 mkdir "$BUILD_DIR/quarantine"
 : > "$BUILD_DIR/corpus"
-timeout 10 "$AVD_DIR/avd" "$DIR" "$BUILD_DIR/corpus" "$BUILD_DIR/quarantine" \
-    "$BUILD_DIR/corpus" "$BUILD_DIR/control.sock" > "$BUILD_DIR/out" 2>&1
+timeout -k 5 10 stdbuf -oL "$AVD_DIR/avd" "$DIR" "$BUILD_DIR/corpus" \
+    "$BUILD_DIR/quarantine" "$BUILD_DIR/corpus" "$BUILD_DIR/control.sock" \
+    > "$BUILD_DIR/out" 2>&1
 RC=$?
-if [ "$RC" -lt 126 ] && grep -qF 'could not resolve family' "$BUILD_DIR/out"; then
+if [ "$RC" -lt 126 ] &&
+   grep -qE 'could not resolve family|failed to register with|registered with kernel module' \
+        "$BUILD_DIR/out"; then
     pass "avd itself starts with broken files in its rules directory"
-elif [ "$RC" -eq 124 ] || [ "$RC" -eq 0 ]; then
-    pass "avd itself starts with broken files in its rules directory (module loaded)"
 else
     fail "avd with broken rule files: exit status $RC"
     tail -n 5 "$BUILD_DIR/out"
