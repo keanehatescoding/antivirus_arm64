@@ -1141,11 +1141,14 @@ static int check_thread_open_case(void) {
       sleep(5);
       _exit(43);
     }
-    wait_for_exit(pid, 15000, &code, &sig);
+    /* On a timeout wait_for_exit() kills the child itself and reports that
+     * SIGKILL: a hung child must not pass for av.ko's kill. */
+    if (!wait_for_exit(pid, 15000, &code, &sig))
+      sig = 0;
     if (sig != SIGKILL) {
       outmsg("QEMU_TEST: FAIL: sensitive open by a thread that then exits: "
              "exit=%d sig=%d, expected a kill (43 = survived, 44 = setup "
-             "broke, 45 = the open failed)\n",
+             "broke, 45 = the open failed, -1 = hung)\n",
              code, sig);
       return 1;
     }
