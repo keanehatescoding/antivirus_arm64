@@ -223,6 +223,7 @@ static void probe_claim(void) {
 /* Records the file's mode as the rename is issued; can also fail it. */
 static mode_t mode_at_rename;
 static int rename_errno;
+static const char *occupy; /* somebody creates this just before the rename */
 static bool locked_at_rename, locked_at_chmod;
 /* A path looked up with an inode held, or a rename not relative to an
  * already open directory. */
@@ -260,6 +261,13 @@ static int spy_renameat2(int ofd, const char *from, int nfd, const char *to,
   if (rename_errno) {
     errno = rename_errno;
     return -1;
+  }
+  if (occupy) {
+    int fd = open(occupy, O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+    if (fd < 0 || write(fd, "theirs", 6) != 6)
+      exit(2);
+    close(fd);
   }
   return renameat2(ofd, from, nfd, to, flags);
 }
@@ -559,6 +567,37 @@ int main(int argc, char **argv) {
     check(strncmp(reply, "OK", 2) == 0 &&
               access(cur_meta.original_path, F_OK) == 0,
           "  and succeeds once the scan is done");
+  }
+
+  /* Somebody takes the original path after it was found free. */
+  {
+    char entry[PATH_MAX], buf[16] = "";
+    struct stat st;
+
+    snprintf(entry, sizeof(entry), "%s/e.quarantined", dir);
+    close(fresh(dir, "e.quarantined"));
+    if (chmod(entry, 0400) != 0 || unlink(cur_meta.original_path) != 0)
+      return 2;
+    meta_unlinked = false;
+    occupy = cur_meta.original_path;
+    cmd_quarantine_restore(-1, "e");
+    occupy = NULL;
+    fd = open(cur_meta.original_path, O_RDONLY);
+    rc = fd < 0 ? -1 : (int)read(fd, buf, sizeof(buf));
+    if (fd >= 0)
+      close(fd);
+    check(strncmp(reply, "ERR original path is occupied", 29) == 0 &&
+              rc == 6 && memcmp(buf, "theirs", 6) == 0,
+          "restore never overwrites a file that just took the original path");
+    check(!meta_unlinked && stat(entry, &st) == 0 &&
+              (st.st_mode & 07777) == 0400 && !quarantine_holds,
+          "  and the entry stays quarantined, with its sidecar");
+    if (unlink(cur_meta.original_path) != 0)
+      return 2;
+    cmd_quarantine_restore(-1, "e");
+    check(strncmp(reply, "OK", 2) == 0 &&
+              access(cur_meta.original_path, F_OK) == 0,
+          "  and can be restored once the path is free");
   }
 
   /* When set-uid/set-gid come back. */

@@ -139,6 +139,17 @@ any set-uid/set-gid bits. After the same first checks, set the owner by hand to
 the one in avd's log. If both failed, the reply names the mode and the log gives
 both: set the owner first, as changing it can clear mode bits.
 
+If avd is killed or the machine goes down during a restore, the file can be back
+at its original path but still at mode 0000, and avd does not finish the restore
+when it starts again. `QUARANTINE LIST` no longer shows the entry and a second
+`RESTORE` cannot find it, but its `<id>.quarantined.meta` is still in the
+quarantine directory. To finish by hand, do the same first checks, and compare
+the file's SHA-256 with the one in that metadata file, if it has one. Then set
+the owner and mode recorded there, owner first. Leave out any set-uid/set-gid
+bits (the leading digit of a four-digit mode), because avd may have withheld
+them, unless you trust the file with them. `QUARANTINE DELETE <id>` then removes
+the leftover metadata.
+
 After an `OK`, check the owner and mode in these cases:
 
 - **Set-uid/set-gid.** These bits come back only on a file owned by root
