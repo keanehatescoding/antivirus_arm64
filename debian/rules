@@ -42,8 +42,6 @@ override_dh_auto_install:
 		>> $(CURDIR)/debian/hyprav-dkms/usr/src/hyprav-av-$(DEB_VERSION_UPSTREAM)/dkms.conf
 	echo 'MAKE[0]="make KDIR=$${kernel_source_dir}"' \
 		>> $(CURDIR)/debian/hyprav-dkms/usr/src/hyprav-av-$(DEB_VERSION_UPSTREAM)/dkms.conf
-	echo 'CLEAN="make KDIR=$${kernel_source_dir} clean"' \
-		>> $(CURDIR)/debian/hyprav-dkms/usr/src/hyprav-av-$(DEB_VERSION_UPSTREAM)/dkms.conf
 
 	$(MAKE) -C userspace/av-gui install \
 		DESTDIR=$(CURDIR)/debian/hyprav-gui PREFIX=/usr

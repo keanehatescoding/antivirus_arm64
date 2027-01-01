@@ -21,8 +21,8 @@
 #      Clang, and a kernel module built with a different compiler family
 #      than the target kernel breaks under LTO/CFI. av/Makefile already
 #      supports `make CC=clang LLVM=1` for exactly this; the DKMS
-#      MAKE/CLEAN lines below auto-detect a Clang-built target from its
-#      own .config and pass LLVM=1 only then, so a GCC-built spin (the
+#      MAKE line below auto-detects a Clang-built target from its
+#      own .config and passes LLVM=1 only then, so a GCC-built spin (the
 #      linux-cachyos default) is unaffected.
 #
 # Everything else - overriding the git source via HYPRAV_CI_SOURCE,
@@ -116,11 +116,11 @@ package_hyprav-dkms() {
 
   # Same KDIR override as every other packaging variant (dkms may target
   # a kernel that isn't `uname -r`), PLUS the Clang autodetect the Arch
-  # variant doesn't need: dkms evaluates MAKE[0]/CLEAN as shell, so the
+  # variant doesn't need: dkms evaluates MAKE[0] as shell, so the
   # `$(grep ... && echo ...)` runs at build time against the specific
   # kernel dkms is building for and appends `CC=clang LLVM=1` only for a
-  # Clang-built target. ${kernel_source_dir} is set by dkms before these
-  # lines are evaluated; it is escaped (\$) so it is expanded by dkms at
+  # Clang-built target. ${kernel_source_dir} is set by dkms before that
+  # line is evaluated; it is escaped (\$) so it is expanded by dkms at
   # build time, not by makepkg while writing this file.
   cat > "$_dkmsdir/dkms.conf" <<'EOF'
 PACKAGE_NAME="hyprav-av"
@@ -129,7 +129,6 @@ BUILT_MODULE_NAME[0]="av"
 DEST_MODULE_LOCATION[0]="/kernel/drivers/misc"
 AUTOINSTALL="yes"
 MAKE[0]="make KDIR=${kernel_source_dir} $(grep -qs '^CONFIG_CC_IS_CLANG=y' ${kernel_source_dir}/.config && echo CC=clang LLVM=1)"
-CLEAN="make KDIR=${kernel_source_dir} $(grep -qs '^CONFIG_CC_IS_CLANG=y' ${kernel_source_dir}/.config && echo CC=clang LLVM=1) clean"
 EOF
   # Substitute the version after the fact so the heredoc above can stay
   # fully single-quoted (needed so ${kernel_source_dir} and $(grep ...)
