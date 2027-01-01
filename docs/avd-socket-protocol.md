@@ -432,7 +432,8 @@ it gets there.
     avd then exits with status 1, which closes the gate and removes its
     marks, and `Restart=on-failure` starts it again. A hardened replacement that cannot be probed because
     retired workers still hold the snapshot budget is kept and probed
-    again for up to 30 s, not killed as faulty. Needs Linux 5.3+
+    again, not killed as faulty: up to 30 probes, one second apart, so 30 s
+    or more if the probes themselves are slow. Needs Linux 5.3+
     (`pidfd_open`).
   - *Before you set `AVD_SCAN_PROCS_HARDEN=1`.* Hardening isolates the
     parsers; it does not by itself block anything. A scan that gets no
