@@ -335,8 +335,10 @@ it gets there.
     `NO_NEW_PRIVS` (`userspace/avd/daemon_caps.h`, which says why each one
     is kept): `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
     `CAP_FOWNER` and `CAP_FSETID` (opening any file to scan it,
-    quarantining it and restoring it with its owner and mode, set-gid
-    for a foreign group included), `CAP_KILL` (stopping workers that run as another user),
+    quarantining it and restoring it with its owner and mode; a set-gid
+    bit for a group avd is not in needs `CAP_FSETID`, and comes back only
+    if the restore's set-uid/set-gid checks above pass), `CAP_KILL`
+    (stopping workers that run as another user),
     `CAP_NET_ADMIN` (every verdict sent to av.ko) and `CAP_SYS_PTRACE`
     (the exec scan's `/proc/<pid>/exe` fallback). Everything else is gone
     for good, including `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SETUID`,
