@@ -116,12 +116,12 @@ best avoided — particularly right before a tag.
   are both kernel-version-sensitive. That's exactly what the
   `build-matrix.yml` matrix exists to catch — "works on my kernel" isn't
   enough on its own.
-- arm64 only, for now — the open hook resolves `__arm64_sys_openat` by
-  symbol name, and handlers read arguments out of `pt_regs.regs[]`.
-  Porting to x86_64 means finding the equivalent `__x64_sys_*` symbol and
-  the `di`/`si`/`dx`/`r10`/`r8`/`r9` register mapping throughout, not just
-  a `Makefile` tweak. The unlink/rename hooks (`security_path_*`, which
-  need `CONFIG_SECURITY_PATH=y`) are arch-neutral apart from
+- arm64 only, for now — some handlers read arguments out of
+  `pt_regs.regs[]`, and the hooks are chosen for what arm64 allows to be
+  probed: the open hook uses `vfs_open`/`finish_open` because
+  `security_file_open` cannot be probed there. The unlink/rename hooks
+  (`security_path_*`, which need `CONFIG_SECURITY_PATH=y`) are arch-neutral
+  apart from
   `av_path_hook_check()`'s syscall numbers, and so is the exec hook: it
   probes the kernel's own exec path (`bprm_execve`, falling back to
   `security_bprm_check`) — arch-independent symbols either way — and

@@ -66,6 +66,7 @@
 /* After <sys/mount.h>: it defines the MS_* flags as macros, which breaks
  * the enum in older glibc versions of that header. */
 #include <linux/io_uring.h>
+#include <linux/openat2.h>
 
 #define EICAR                                                                \
   "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
@@ -756,8 +757,7 @@ static int run_self_delete_case(const char *exec_path, const char *mode,
 
 /* Runs up to three file operations in a child and returns whether av.ko
  * killed it. The kill is asynchronous, so the child lingers after the last
- * operation. It has to be a child: av.ko never kills pid 1. Pathnames are
- * touched first because the syscall probes cannot fault in a page. */
+ * operation. It has to be a child: av.ko never kills pid 1. */
 struct sensitive_op {
   char what; /* 'o' create for writing, 'r' rename, 'u' unlink, 0 end */
   const char *path, *newpath;
@@ -784,11 +784,6 @@ static int run_sensitive_ops(const struct sensitive_op ops[3], pid_t *child) {
     die("fork(sensitive ops)");
   if (pid == 0) {
     for (i = 0; i < 3 && ops[i].what; i++) {
-      volatile char touch = ops[i].path[0];
-
-      if (ops[i].newpath)
-        touch = ops[i].newpath[0];
-      (void)touch;
       if (ops[i].what == 'o') {
         fd = open(ops[i].path, O_WRONLY | O_CREAT, 0600);
         if (fd < 0)
@@ -1097,11 +1092,11 @@ static int check_exited_cases(void) {
   return failed;
 }
 
-/* ---- helpers for the unlink/rmdir/rename route cases ----
+/* ---- helpers for the open/unlink/rmdir/rename route cases ----
  *
- * av.ko must see a sensitive path removed or renamed whichever way the
- * call enters the kernel. Its former probes on the __arm64_sys_* wrappers
- * missed io_uring and 32-bit calls. (Only io_uring is exercised here: a
+ * av.ko must see a sensitive path written, removed or renamed whichever way
+ * the call enters the kernel. Its former probes on the __arm64_sys_*
+ * wrappers missed io_uring and 32-bit calls. (Only io_uring is exercised here: a
  * 32-bit call needs a 32-bit binary and a CPU that still runs one.) Each
  * case forks a child that makes one call; the exec machinery is not
  * involved. */
@@ -1159,7 +1154,16 @@ static int check_thread_open_case(void) {
 /* R_DEAD_LEADER: a plain call, made by a second thread once the thread group
  * leader has exited and is a zombie. */
 enum route { R_SYSCALL, R_IO_URING, R_DEAD_LEADER };
-enum path_op { OP_UNLINK, OP_RMDIR, OP_RENAME };
+enum path_op {
+  OP_UNLINK,
+  OP_RMDIR,
+  OP_RENAME,
+  OP_WRITE,  /* openat() for writing */
+  OP_WRITE2, /* openat2() for writing */
+  OP_COLD,   /* OP_WRITE with the path in a page that is not resident */
+  OP_LEASED, /* OP_WRITE refused late, inside the kernel's vfs_open() */
+  OP_READ,   /* openat() for reading */
+};
 
 static long neg_errno(long ret) { return ret < 0 ? -errno : ret; }
 
@@ -1195,6 +1199,9 @@ static long uring_path_op(enum path_op op, int dfd, const char *a,
     sqe->opcode = IORING_OP_RENAMEAT;
     sqe->len = (unsigned int)AT_FDCWD;
     sqe->addr2 = (unsigned long)b;
+  } else if (op == OP_WRITE) {
+    sqe->opcode = IORING_OP_OPENAT;
+    sqe->open_flags = O_WRONLY;
   } else {
     sqe->opcode = IORING_OP_UNLINKAT;
     sqe->unlink_flags = op == OP_RMDIR ? AT_REMOVEDIR : 0;
@@ -1209,6 +1216,38 @@ static long uring_path_op(enum path_op op, int dfd, const char *a,
                       __ATOMIC_ACQUIRE) == 0)
     return -EPROTO;
   return ((struct io_uring_cqe *)(cq + pr.cq_off.cqes))->res;
+}
+
+/* The open cases. Returns 0 or -errno. */
+static long open_path_op(enum path_op op, int dfd, const char *path) {
+  struct open_how how = {.flags = O_WRONLY};
+  int flags = O_WRONLY;
+  long ret;
+
+  if (op == OP_WRITE2) {
+    ret = syscall(SYS_openat2, dfd, path, &how, sizeof(how));
+    return ret < 0 ? -errno : 0;
+  }
+  if (op == OP_COLD) {
+    /* Never touched, so not mapped yet: only the system call itself can
+     * fault it in. */
+    int fd = open(path, O_RDONLY);
+
+    path = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (fd < 0 || path == MAP_FAILED)
+      return -EPROTO;
+  } else if (op == OP_LEASED) {
+    int fd = open(path, O_RDONLY);
+
+    signal(SIGIO, SIG_IGN); /* sent to the holder when the lease breaks */
+    if (fd < 0 || fcntl(fd, F_SETLEASE, F_RDLCK) != 0)
+      return -EPROTO;
+    flags |= O_NONBLOCK;
+  } else if (op == OP_READ) {
+    flags = O_RDONLY;
+  }
+  ret = syscall(SYS_openat, dfd, path, flags, 0);
+  return ret < 0 ? -errno : 0;
 }
 
 struct route_case {
@@ -1243,6 +1282,10 @@ static long do_route(const struct route_case *c) {
       _exit(44);
     return ret;
   }
+  /* A forked child has none of the binary's pages mapped yet. Read the
+   * names, so that only OP_COLD tests a path that is not resident. */
+  if (strlen(c->a) + (c->b ? strlen(c->b) : 0) == 0)
+    _exit(44);
   if (c->chroot_dir && (chroot(c->chroot_dir) != 0 || chdir("/") != 0))
     _exit(44);
   if (c->dir) {
@@ -1250,8 +1293,13 @@ static long do_route(const struct route_case *c) {
     if (dfd < 0)
       _exit(44);
   }
-  if (c->route == R_IO_URING)
-    return uring_path_op(c->op, dfd, c->a, c->b);
+  if (c->route == R_IO_URING) {
+    long ret = uring_path_op(c->op, dfd, c->a, c->b);
+
+    return c->op == OP_WRITE && ret > 0 ? 0 : ret; /* a new descriptor */
+  }
+  if (c->op >= OP_WRITE)
+    return open_path_op(c->op, dfd, c->a);
   /* syscall(), not the libc wrappers: which entry point is used is the
    * whole point. arm64 has only the *at() forms. */
   if (c->op == OP_RENAME)
@@ -1311,8 +1359,11 @@ static pid_t start_route_case(const struct route_case *c) {
   static const char *const files[] = {"/tmp/rt/.ssh/key", "/tmp/rt/.ssh/boot/x",
                                       "/tmp/rt/plain", "/tmp/rt/plain2",
                                       "/tmp/rt/plain3", "/tmp/rt/plain4",
+                                      "/tmp/rt/plain5", "/tmp/rt/plain6",
+                                      "/tmp/rt/.ssh/leased",
                                       IMG "/etc/sudoers.d/a",
-                                      IMG "/etc/sudoers.d/b"};
+                                      IMG "/etc/sudoers.d/b",
+                                      IMG "/etc/sudoers.d/c"};
   size_t i;
   pid_t pid;
 
@@ -1322,8 +1373,10 @@ static pid_t start_route_case(const struct route_case *c) {
       (mkdir("/tmp/rt/.ssh/dir", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/dir", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/other", 0755) != 0 && errno != EEXIST) ||
-      (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST))
+      (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST) ||
+      (symlink(".ssh/key", "/tmp/rt/keyalias") != 0 && errno != EEXIST))
     die("route case fixtures");
+  write_file("/tmp/rt/coldname", "/tmp/rt/.ssh/key");
   if (mkdir(IMG, 0755) == 0) {
     if (mount("tmpfs", IMG, "tmpfs", 0, NULL) != 0 ||
         mkdir(IMG "/etc", 0755) != 0 ||
@@ -1367,8 +1420,9 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
     snprintf(where, sizeof(where), "path=\"/rt/.ssh%s\" ",
              c->b ? c->b : c->a);
   snprintf(needle, sizeof(needle), "%sreason=\"%s\" pid=%d\n", where,
-           c->op == OP_RENAME ? "rename involving sensitive path"
-                              : "deletion of sensitive path",
+           c->op >= OP_WRITE    ? "write-intent open of sensitive path"
+           : c->op == OP_RENAME ? "rename involving sensitive path"
+                                : "deletion of sensitive path",
            (int)pid);
   logged = strstr(read_kernel_log(), needle) != NULL;
   outmsg("QEMU_TEST: route case (%s) -> %s (exit=%d sig=%d)\n", c->what,
@@ -1434,49 +1488,130 @@ static int check_no_false_dead_hook(void) {
   return 0;
 }
 
-/* An extension-append rename burst from a chroot whose root lies under a
- * "/.cache/" directory. Cache paths are exempt from the burst counter, but
- * the caller's own names have no such part, so it must be killed. */
-static int check_chroot_rename_burst(void) {
+/* Bursts of file operations by one process, each long enough to trip the
+ * bulk-modification heuristics if av.ko counts it. Two run in a chroot whose
+ * root lies under a "/.cache/" directory: cache paths are exempt from the
+ * counters, but the caller's own names have no such part. */
 #define BURST_ROOT "/tmp/.cache/rootfs"
-  enum { BURST = 150 };
-  char from[64], to[64], needle[128];
-  int i, code, sig;
+#define BURST 150
+
+static int burst_rename(int i) {
+  char from[32], to[32];
+
+  snprintf(from, sizeof(from), "/f%d", i);
+  snprintf(to, sizeof(to), "/f%d.crypt", i);
+  return rename(from, to);
+}
+
+static int burst_write(int i) {
+  char name[32];
+  int fd;
+
+  snprintf(name, sizeof(name), "/f%d", i);
+  fd = open(name, O_WRONLY);
+  return fd < 0 ? -1 : close(fd);
+}
+
+static int burst_symlinks(int i) {
+  char name[32];
+  int fd;
+
+  /* All of them lead to one file. */
+  snprintf(name, sizeof(name), "/l%d", i);
+  fd = open(name, O_WRONLY);
+  return fd < 0 ? -1 : close(fd);
+}
+
+static int burst_tmpfile(int i) {
+  int fd = open("/", O_TMPFILE | O_RDWR, 0600);
+
+  (void)i;
+  return fd < 0 ? -1 : close(fd);
+}
+
+/* The kernel opens a file of its own for each queue, but the program has not
+ * written to any file. */
+static int burst_mqueues(int i) {
+  struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
+  char name[32];
+  mqd_t q;
+
+  snprintf(name, sizeof(name), "/q%d", i);
+  q = mq_open(name, O_CREAT | O_RDWR, 0600, &attr);
+  return q == (mqd_t)-1 || mq_close(q) != 0 ? -1 : mq_unlink(name);
+}
+
+static int check_bursts(void) {
+  static const struct {
+    const char *what;
+    int (*op)(int i);
+    const char *root;
+    const char *reason; /* expected in the kill line; NULL: must survive */
+  } bursts[] = {
+      {"write burst", burst_write, "/tmp/burst", "ransomware pattern)"},
+      {"chroot write burst", burst_write, BURST_ROOT, "ransomware pattern)"},
+      {"chroot rename burst", burst_rename, BURST_ROOT, "encryption pass)"},
+      {"control: burst of O_TMPFILE opens", burst_tmpfile, "/tmp/burst", NULL},
+      {"control: burst of writes to one file", burst_symlinks, "/tmp/burst",
+       NULL},
+      {"control: burst of message queues", burst_mqueues, "/tmp/burst", NULL},
+  };
+  char path[64], needle[128];
+  int code, sig, failed = 0;
+  size_t b;
   pid_t pid;
+  int i;
 
   if ((mkdir("/tmp/.cache", 0755) != 0 && errno != EEXIST) ||
-      (mkdir(BURST_ROOT, 0755) != 0 && errno != EEXIST))
-    die("mkdir " BURST_ROOT);
+      (mkdir(BURST_ROOT, 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/burst", 0755) != 0 && errno != EEXIST))
+    die("mkdir for the bursts");
   for (i = 0; i < BURST; i++) {
-    snprintf(from, sizeof(from), BURST_ROOT "/f%d", i);
-    write_file(from, "x");
+    snprintf(path, sizeof(path), BURST_ROOT "/f%d", i);
+    write_file(path, "x");
+    snprintf(path, sizeof(path), "/tmp/burst/f%d", i);
+    write_file(path, "x");
+    snprintf(path, sizeof(path), "/tmp/burst/l%d", i);
+    if (symlink("f0", path) != 0)
+      die("symlink for the bursts");
   }
-  pid = fork();
-  if (pid < 0)
-    die("fork(rename burst)");
-  if (pid == 0) {
-    if (chroot(BURST_ROOT) != 0 || chdir("/") != 0)
-      _exit(44);
-    for (i = 0; i < BURST; i++) {
-      snprintf(from, sizeof(from), "/f%d", i);
-      snprintf(to, sizeof(to), "/f%d.crypt", i);
-      if (rename(from, to) != 0)
-        _exit(45);
+  for (b = 0; b < sizeof(bursts) / sizeof(bursts[0]); b++) {
+    int want = bursts[b].reason != NULL, killed, logged = 0;
+
+    pid = fork();
+    if (pid < 0)
+      die("fork(burst)");
+    if (pid == 0) {
+      if (chroot(bursts[b].root) != 0 || chdir("/") != 0)
+        _exit(44);
+      for (i = 0; i < BURST; i++) {
+        if (bursts[b].op(i) != 0)
+          _exit(45);
+      }
+      if (want)
+        await_kill();
+      usleep(1500 * 1000); /* long enough for a wrong kill to land */
+      _exit(43);
     }
-    await_kill();
+    if (!wait_for_exit(pid, 15000, &code, &sig))
+      sig = 0; /* timed out: not av.ko's kill */
+    killed = sig == SIGKILL;
+    if (want) {
+      snprintf(needle, sizeof(needle), "%s\" pid=%d\n", bursts[b].reason,
+               (int)pid);
+      logged = strstr(read_kernel_log(), needle) != NULL;
+    }
+    outmsg("QEMU_TEST: route case (%s) -> %s (exit=%d sig=%d)\n",
+           bursts[b].what, killed ? "killed" : "not killed", code, sig);
+    if (killed != want || logged != want || (!killed && code != 43)) {
+      outmsg("QEMU_TEST: FAIL: route case (%s): expected %s; kill line %s, "
+             "exit %d (43 = survived, 44 = setup broke, 45 = a call failed)\n",
+             bursts[b].what, want ? "a kill" : "no kill",
+             logged ? "logged" : "not logged", code);
+      failed = 1;
+    }
   }
-  if (!wait_for_exit(pid, 15000, &code, &sig))
-    sig = 0; /* timed out: not av.ko's kill */
-  snprintf(needle, sizeof(needle), "encryption pass)\" pid=%d\n", (int)pid);
-  outmsg("QEMU_TEST: chroot rename burst -> exit=%d sig=%d\n", code, sig);
-  if (sig != SIGKILL || !strstr(read_kernel_log(), needle)) {
-    outmsg("QEMU_TEST: FAIL: rename burst in a chroot under /.cache/ was not "
-           "killed, or not for the burst (44 = setup broke, 45 = a "
-           "rename failed)\n");
-    return 1;
-  }
-  return 0;
-#undef BURST_ROOT
+  return failed;
 }
 
 int main(int argc, char *const argv[]) {
@@ -2591,6 +2726,26 @@ int main(int argc, char *const argv[]) {
          0, 0, "/tmp/rt/.ssh", 0, 1, 1},
         {"rename inside a chroot, then renamed", R_SYSCALL, OP_RENAME, "/key",
          "/key2", 0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"openat for writing", R_SYSCALL, OP_WRITE, KEY, 0, 0, 0, 0, 1, 0},
+        {"openat2 for writing", R_SYSCALL, OP_WRITE2, KEY, 0, 0, 0, 0, 1, 0},
+        {"io_uring open for writing", R_IO_URING, OP_WRITE, KEY, 0, 0, 0, 0,
+         1, 0},
+        {"write, path not resident", R_SYSCALL, OP_COLD, "/tmp/rt/coldname",
+         0, 0, 0, 0, 1, 0},
+        {"write, bare name in a dirfd", R_SYSCALL, OP_WRITE, "key", 0,
+         "/tmp/rt/.ssh", 0, 0, 1, 0},
+        {"write through a symlinked directory", R_SYSCALL, OP_WRITE,
+         "/tmp/rt/alias/key", 0, 0, 0, 0, 1, 0},
+        {"write through a symlinked file", R_SYSCALL, OP_WRITE,
+         "/tmp/rt/keyalias", 0, 0, 0, 0, 1, 0},
+        {"write inside a chroot", R_SYSCALL, OP_WRITE, "/key", 0, 0,
+         "/tmp/rt/.ssh", 0, 1, 0},
+        {"write inside a chroot, then renamed", R_SYSCALL, OP_WRITE, "/key", 0,
+         0, "/tmp/rt/.ssh", 0, 1, 1},
+        {"write to /boot/x inside a chroot", R_SYSCALL, OP_WRITE, "/boot/x", 0,
+         0, "/tmp/rt/.ssh", 0, 1, 0},
+        {"write to /boot/x inside a chroot, then renamed", R_SYSCALL, OP_WRITE,
+         "/boot/x", 0, 0, "/tmp/rt/.ssh", 0, 1, 1},
         {"unlinkat, leader exited", R_DEAD_LEADER, OP_UNLINK, KEY, 0, 0, 0, 0,
          1, 0},
         /* And what must be left alone. These run side by side, each on a
@@ -2612,6 +2767,18 @@ int main(int argc, char *const argv[]) {
          "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0, 0},
         {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,
          "/tmp/rt/.ssh/none", 0, 0, 0, -ENOENT, 0, 0},
+        {"control: write", R_SYSCALL, OP_WRITE, "/tmp/rt/plain5", 0, 0, 0, 0,
+         0, 0},
+        {"control: write in a mounted image", R_SYSCALL, OP_WRITE,
+         "/mnt/etc/sudoers.d/c", 0, 0, "/tmp/rt", 0, 0, 0},
+        {"control: write in a harmless chroot", R_SYSCALL, OP_WRITE,
+         "/plain6", 0, 0, "/tmp/rt", 0, 0, 0},
+        {"control: read of a sensitive file", R_SYSCALL, OP_READ, KEY, 0, 0, 0,
+         0, 0, 0},
+        {"control: write to a sensitive directory, refused", R_SYSCALL,
+         OP_WRITE, SDIR, 0, 0, 0, -EISDIR, 0, 0},
+        {"control: write to a leased sensitive file, refused", R_SYSCALL,
+         OP_LEASED, "/tmp/rt/.ssh/leased", 0, 0, 0, -EWOULDBLOCK, 0, 0},
     };
 #undef KEY
 #undef SDIR
@@ -2634,7 +2801,7 @@ int main(int argc, char *const argv[]) {
         failed |= finish_route_case(&cases[i], controls[i]);
     }
     failed |= check_protected_dead_leader();
-    failed |= check_chroot_rename_burst();
+    failed |= check_bursts();
     if (failed) {
       outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
       poweroff_now();
@@ -2642,7 +2809,7 @@ int main(int argc, char *const argv[]) {
     }
   }
   /* Fixed marker for qemu-boot-test.yml - see the cold-pathname one. */
-  outmsg("QEMU_TEST: unlink/rmdir/rename route check passed\n");
+  outmsg("QEMU_TEST: open/unlink/rmdir/rename route check passed\n");
 
   /* ---- Sensitive paths that are logged, not killed ----
    *
@@ -2697,7 +2864,7 @@ int main(int argc, char *const argv[]) {
         {"write to /etc/passwd by a very deep path",
          {{'o', deep, NULL}},
          1,
-         {NULL}},
+         {"path=\"/etc/passwd\" reason=\"write-intent open of"}},
         {"deletion of /etc/shadow",
          {{'u', "/etc/shadow", NULL}},
          1,
@@ -2706,7 +2873,7 @@ int main(int argc, char *const argv[]) {
     size_t i, j;
     int k;
 
-    /* A path too deep for av.ko to normalize, back up to the real file. */
+    /* Deep down, then back up to the real file. */
     strcpy(deep, "/tmp");
     for (k = 0; k < 128; k++) {
       strcat(deep, "/d");
