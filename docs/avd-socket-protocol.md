@@ -359,6 +359,31 @@ it gets there.
     threads can no longer load a kernel module, mount, change uid or raise
     their capabilities again. This limits what a bug in the daemon can do
     by itself; it does not contain an attacker who runs code in it.
+  - *The hardened daemon may only make the system calls it needs.* As the
+    last step of start-up, `AVD_SCAN_PROCS_HARDEN=1` puts a seccomp
+    filter on every thread of avd (`userspace/avd/daemon_filter.h` has the
+    list); the log says `system call filter on in the daemon (enforcing)`.
+    avd does not run without it: if it cannot be installed, avd exits with
+    status 1. What only start-up needs is refused from then on:
+    new sockets, `bind`, `fanotify_init` and `fanotify_mark`. So is what
+    avd never does: running programs, `fork`, `ptrace`, mounting, loading
+    modules, `bpf`, changing uid, `io_uring`. Some calls are
+    limited by argument: `connect` works on one socket made for shutdown,
+    `kill` only ends avd itself or the supervisor, signals through a pidfd
+    can only be `SIGKILL`, `clone` only starts threads, and memory cannot be
+    made executable (that one only fails, with `EPERM`). The supervisor and the workers do not have this
+    filter; the workers have their own, stricter one (above).
+    Any other refused call kills avd (`SIGSYS`), and `Restart=on-failure` starts it
+    again. If that happens, for example after a libc update,
+    `AVD_DAEMON_SECCOMP=log` lets such calls through and has the kernel log
+    each one (audit type 1326, with the call's number) instead; any other
+    value than `log`, `kill` or empty stops avd from starting. Without
+    `AVD_SCAN_PROCS_HARDEN=1` there is no filter and the variable is
+    ignored. The filter cannot see paths, and avd must open, rename and
+    delete files anywhere, and write some. So it does not contain an
+    attacker who runs code in avd: they can still replace root's files, or
+    write another process's memory through `/proc/<pid>/mem`. It takes
+    the rest of the kernel's interface away from them.
   - *The request is bounded - with caveats.* A request has
     `AVD_SCAN_TIMEOUT_SECS` from when it arrived (kernel-triggered) or
     started (the other paths). If no worker is free by then the scan

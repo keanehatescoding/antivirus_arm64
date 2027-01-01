@@ -121,6 +121,7 @@
 #include "control_parse.h"
 #include "scanproc_harden.h"
 #include "daemon_caps.h"
+#include "daemon_filter.h"
 #include <pwd.h>
 #include <poll.h>
 
@@ -384,6 +385,13 @@ static int avd_scan_procs_harden = 0;
  * first action, the main thread after its last privileged step. Set once
  * in main() before any thread exists, read-only after. */
 static bool avd_caps_reduce = false;
+/* ...and ends start-up by putting a system call filter on every thread
+ * (daemon_filter.h). AVD_DAEMON_SECCOMP=log: log what it would refuse
+ * instead of dying on it. */
+static bool daemon_filter_log = false;
+/* Made before the filter, which allows connect() on this descriptor only:
+ * the shutdown path's wake-up of the control thread. -1 without one. */
+static int control_wake_fd = -1;
 
 /* First statement of every thread avd starts. Capabilities are per
  * thread, so a thread that skipped this would keep whatever its creator
@@ -7625,6 +7633,40 @@ static bool avd_env_flag(const char *env_name) {
          !strcasecmp(v, "yes") || !strcasecmp(v, "on");
 }
 
+/* AVD_DAEMON_SECCOMP: unset or "kill" enforces, "log" only logs. Anything
+ * else is refused, like a typo in any switch that turns protection off. */
+static int daemon_filter_parse_mode(const char *v, bool *log_only) {
+  if (!v || !v[0] || !strcmp(v, "kill"))
+    *log_only = false;
+  else if (!strcmp(v, "log"))
+    *log_only = true;
+  else
+    return -1;
+  return 0;
+}
+
+/* Put the daemon's system call filter on every thread. Main thread only,
+ * after its last start-up step: what only start-up needs is refused from
+ * here on. */
+static int daemon_filter_start(bool control_started) {
+  struct df_config c = {.self_pid = getpid(),
+                        .sup_pid = scanproc_sup_pid,
+                        .wake_fd = -1,
+                        .log_only = daemon_filter_log};
+
+  if (control_started) {
+    /* Non-blocking: with the listen backlog full, connect() would wait for
+     * an accept() that may not come. Then the thread has connections to
+     * accept and needs no wake-up. */
+    control_wake_fd =
+        socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (control_wake_fd < 0)
+      return -1;
+    c.wake_fd = control_wake_fd;
+  }
+  return df_install(&c);
+}
+
 /* Tri-state env parser for knobs whose default is not the same as off.
  * Unset and unrecognised both map to DEFAULT so the caller can pick its
  * own default behavior - the alternative would silently flip to off on
@@ -7883,6 +7925,14 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (avd_scan_procs_harden &&
+      daemon_filter_parse_mode(getenv("AVD_DAEMON_SECCOMP"),
+                               &daemon_filter_log) != 0) {
+    fprintf(stderr, "avd: AVD_DAEMON_SECCOMP must be \"kill\" (the default) "
+                    "or \"log\" - refusing to start\n");
+    return 1;
+  }
+
   /* Still no thread: check now, while refusing to start is cheap, that
    * every thread will be able to reduce its capabilities later (it needs
    * CAP_SETPCAP to shrink the bounding set, unless the service manager
@@ -8101,6 +8151,24 @@ int main(int argc, char **argv) {
       }
     }
 
+    /* Start-up is over, so the filter goes on now. It covers every thread,
+     * also the ones already running; those are past their own start-up too,
+     * or still in dc_apply(), which the filter allows. */
+    if (avd_caps_reduce && atomic_load(&running)) {
+      if (daemon_filter_start(control_started) != 0) {
+        fprintf(stderr,
+                "avd: could not install the daemon's system call filter: %s - "
+                "shutting down rather than run without it\n",
+                strerror(errno));
+        startup_failed = true;
+        atomic_store(&running, 0);
+      } else {
+        printf("avd: system call filter on in the daemon (%s)\n",
+               daemon_filter_log ? "log only, AVD_DAEMON_SECCOMP=log"
+                                 : "enforcing");
+      }
+    }
+
     /* poll() first, then receive. nl_recvmsgs_default() cannot be
      * relied on to return when a signal arrives: libnl retries EINTR
      * inside its own recvmsg() (verified against libnl 3.12.0 - a
@@ -8217,9 +8285,11 @@ int main(int argc, char **argv) {
        * spawned for it like any other (control_conn_main() below,
        * reading an empty line from a peer that's already gone -
        * harmless), which is fine since this only happens once, at
-       * shutdown. */
+       * shutdown. Hardened mode made the socket before its filter,
+       * which refuses socket(). */
       {
-        int wake_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        int wake_fd = control_wake_fd >= 0 ? control_wake_fd
+                                           : socket(AF_UNIX, SOCK_STREAM, 0);
 
         if (wake_fd >= 0) {
           struct sockaddr_un wake_addr;

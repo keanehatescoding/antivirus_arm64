@@ -25,6 +25,7 @@ class HeaderDependenciesTest(unittest.TestCase):
                      "userspace/avd/wire_escape.h", "userspace/avd/control_parse.h",
                      "userspace/avd/scanproc_harden.h",
                      "userspace/avd/daemon_caps.h",
+                     "userspace/avd/daemon_filter.h",
                      "av/netlink_proto.h"]
             for name in files:
                 path = root / name
@@ -64,6 +65,10 @@ class HeaderDependenciesTest(unittest.TestCase):
     def test_avd_rebuilds_after_daemon_caps_header_change(self):
         self.check_wire_dependency("avd", "avd.o", "-c avd.c -o avd.o",
                                    header="userspace/avd/daemon_caps.h")
+
+    def test_avd_rebuilds_after_daemon_filter_header_change(self):
+        self.check_wire_dependency("avd", "avd.o", "-c avd.c -o avd.o",
+                                   header="userspace/avd/daemon_filter.h")
 
 
 if __name__ == "__main__":
