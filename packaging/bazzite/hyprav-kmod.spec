@@ -72,9 +72,9 @@ an akmod so it is rebuilt on the client against every installed kernel -
 the Fedora Atomic / Bazzite counterpart to the DKMS package in
 packaging/fedora/hyprav.spec.
 
-arm64 only as shipped - hooks __arm64_sys_* syscall symbols by name. The
-exec hook itself is arch-independent (bprm_execve, or security_bprm_check
-as a fallback) and needs no kernel config beyond CONFIG_KPROBES=y.
+arm64 only as shipped - the open hook resolves __arm64_sys_openat by name
+and handlers read arm64 registers. Needs a kernel with CONFIG_KPROBES=y
+and CONFIG_SECURITY_PATH=y (set wherever AppArmor or Landlock is).
 
 %prep
 %autosetup -n antivirus-%{gitcommit}

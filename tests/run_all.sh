@@ -77,6 +77,12 @@ echo "### test_sensitive_proc.sh (static checks pinning the #85/#86 fixes) ###"
 "$REPO_ROOT/tests/test_sensitive_proc.sh" || FAIL=1
 
 echo
+echo "### test_path_class.sh (kill, log or ignore, per sensitive path) ###"
+# Pure userspace: builds the default list and the matcher from
+# av/behavior.c into a harness. No root, no module, no VM.
+"$REPO_ROOT/tests/test_path_class.sh" || FAIL=1
+
+echo
 echo "### test_wire_escape.sh (control-protocol percent-escaping, #59/#64) ###"
 # Pure userspace, no root, no module, no VM: builds a small C harness
 # around userspace/avd/wire_escape.h and pins the GUI's Python mirror
