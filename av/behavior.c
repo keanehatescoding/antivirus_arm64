@@ -1874,8 +1874,9 @@ static bool is_extension_append_rename(const char *old_path,
 
 /* Shared kill-and-log helper - like main.c's av_kill(), duplicated here
  * rather than shared across modules to keep behavior.c self-contained.
- * Unlike av_kill() it signals the whole thread group, so a tgid target
- * works even when its leader has exited.
+ * Always writes one record: killed, suppressed by the PID-1 guard or the
+ * protected list, or already gone. Like av_kill() it signals the process, so
+ * a tgid target works even when its leader has exited.
  *
  * SAFETY NET: never target PID 1, full stop, regardless of what
  * triggered detection. Killing init can panic the kernel outright.
@@ -1945,11 +1946,18 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
    * tgid pid names while other threads run) it does not start a group exit,
    * so the rest of the process would carry on. kill_pid() picks a live
    * thread. priv=1: this is the module acting, not a signal from user
-   * space. Logged after the call: -ESRCH means the target is gone, which
-   * is not a kill. */
+   * space.
+   *
+   * -ESRCH: this runs in a worker, and by now the process exited by itself
+   * or another worker killed it. What it did still happened, so record it,
+   * but without claiming a kill. */
   if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH)
     pr_alert("kernel-av: event=detected action=kill type=behavioral "
              "path=\"%s\" reason=\"%s\" pid=%d\n",
+             log_path, esc_reason, pid_nr(target_pid));
+  else
+    pr_alert("kernel-av: event=detected action=none target=exited "
+             "type=behavioral path=\"%s\" reason=\"%s\" pid=%d\n",
              log_path, esc_reason, pid_nr(target_pid));
   kfree(esc_path);
 }

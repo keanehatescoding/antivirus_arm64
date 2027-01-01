@@ -66,6 +66,7 @@ TEST_RULES_DIR="$TEST_TMP_DIR/rules"
 TEST_SOCK_PATH="$TEST_TMP_DIR/control.sock"
 CLEAN_PATH="$TEST_TMP_DIR/clean.sh"
 MALICIOUS_PATH="$TEST_TMP_DIR/shell.sh"
+HOLD_FIFO="$TEST_TMP_DIR/hold.fifo"
 AVD_PID=""
 DAEMON_X_PID=""
 DAEMON_Y_PID=""
@@ -452,10 +453,15 @@ section "scan-request round trip end to end (malicious, YARA-only - no sigtable 
 cat > "$MALICIOUS_PATH" <<'EOF'
 #!/bin/sh
 echo "/bin/sh -i"
+read -r _
 EOF
 chmod +x "$MALICIOUS_PATH"
 dmesg -C
-"$MALICIOUS_PATH" >/dev/null 2>&1
+# The read keeps the script there to be killed: a verdict that comes after
+# it has exited is logged as action=none. Opening a FIFO for both reading
+# and writing never blocks, and reading from it does, as nothing writes.
+mkfifo "$HOLD_FIFO"
+timeout 20 "$MALICIOUS_PATH" <>"$HOLD_FIFO" >/dev/null 2>&1
 sleep 1
 # avd comma-joins every rule name that crossed the score threshold
 # (see rules/heuristics.yar's WEIGHT META comment), not just the one
