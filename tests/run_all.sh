@@ -77,6 +77,12 @@ echo "### test_sensitive_proc.sh (static checks pinning the #85/#86 fixes) ###"
 "$REPO_ROOT/tests/test_sensitive_proc.sh" || FAIL=1
 
 echo
+echo "### test_path_class.sh (kill, log or ignore, per sensitive path) ###"
+# Pure userspace: builds the default list and the matcher from
+# av/behavior.c into a harness. No root, no module, no VM.
+"$REPO_ROOT/tests/test_path_class.sh" || FAIL=1
+
+echo
 echo "### test_wire_escape.sh (control-protocol percent-escaping, #59/#64) ###"
 # Pure userspace, no root, no module, no VM: builds a small C harness
 # around userspace/avd/wire_escape.h and pins the GUI's Python mirror
@@ -89,6 +95,12 @@ echo "### test_quarantine_meta_overlong.sh (sidecar field-injection / truncation
 # Pure userspace: extracts read_quarantine_meta() from avd.c and checks it
 # refuses an over-long or unterminated sidecar line.
 "$REPO_ROOT/tests/test_quarantine_meta_overlong.sh" || FAIL=1
+
+echo
+echo "### test_quarantine_restore_mode.sh (RESTORE keeps set-uid: owner first, then mode) ###"
+# Pure userspace: extracts avd.c's restore functions and checks a restored
+# set-uid/set-gid file keeps its bits, but only once out of quarantine.
+"$REPO_ROOT/tests/test_quarantine_restore_mode.sh" || FAIL=1
 
 echo
 echo "### test_scanproc_harden.sh (scan-worker privilege drop + seccomp, #102) ###"

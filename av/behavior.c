@@ -10,7 +10,7 @@
  * is a tgid, and correctly detecting "the whole process is gone" from
  * an exit hook means reasoning about thread-group-leader-vs-last-
  * thread teardown timing, which is exactly the kind of version-
- * fragile kernel API area main.c's openat/write() comment already
+ * fragile kernel API area main.c's open/write() comment already
  * avoids elsewhere. A sweep that checks liveness via
  * pid_task(find_vpid(pid), PIDTYPE_TGID) gets the same end state
  * (stale entries eventually reclaimed) without that fragility, and
@@ -244,11 +244,11 @@ static bool path_is_pseudo_fs(const char *path) {
 /* Cache/journal/wal/shm paths (see excluded_path_cache_substrings and
  * excluded_path_suffixes above) are noise ONLY for the volume-based
  * rapid-write/rapid-rename counters - they must NOT exempt a path from
- * path_is_sensitive(). A path like ~/.cache/staged is trivially attacker-
+ * classify_path(). A path like ~/.cache/staged is trivially attacker-
  * controlled; folding this into the same check that also skips the
  * sensitive-path test let a rename such as
  * `mv ~/.cache/staged ~/.ssh/authorized_keys` bypass detection entirely
- * via the old-path cache match. Callers must run path_is_sensitive()
+ * via the old-path cache match. Callers must run classify_path()
  * unconditionally and use this function only to gate the rapid-write
  * heuristics. */
 static bool path_is_rapid_write_noise(const char *path) {
@@ -280,7 +280,7 @@ static bool path_is_rapid_write_noise(const char *path) {
  * (see sensitive_defaults[] and AV_SENSITIVE_KIND_* below, roughly
  * 200 lines further down); operator additions/removals at runtime
  * don't need a rebuild anymore. The substring/prefix helpers and
- * path_is_sensitive() itself now walk the dynamic table instead of
+ * classify_path() itself now walk the dynamic table instead of
  * these arrays - both are down with the rest of the sensitive-list
  * machinery. */
 
@@ -824,22 +824,26 @@ int av_behavior_protect_del(const char *path) {
 bool av_behavior_target_is_protected(struct pid *target_pid, char *path_out,
                                      size_t path_out_len) {
   struct task_struct *task;
-  struct mm_struct *mm;
+  struct mm_struct *mm = NULL;
   struct file *exe_file;
   char *buf;
   bool protected = false;
 
+  /* Any thread will do, they share the mm - but not just target_pid's
+   * own: a leader that has exited while other threads live on has none. */
   rcu_read_lock();
   task = pid_task(target_pid, PIDTYPE_PID);
-  if (task)
-    get_task_struct(task);
+  if (task) {
+    struct task_struct *t;
+
+    for_each_thread(task, t) {
+      mm = get_task_mm(t);
+      if (mm)
+        break;
+    }
+  }
   rcu_read_unlock();
 
-  if (!task)
-    return false;
-
-  mm = get_task_mm(task);
-  put_task_struct(task);
   if (!mm)
     return false;
 
@@ -1099,26 +1103,58 @@ static void protected_table_destroy(void) {
  * seed-defaults pass at init time so the effective list starts out
  * identical to the pre-#62 hardcoded set. Substring vs. prefix is
  * carried per-entry (kind field, AV_SENSITIVE_KIND_*) rather than by
- * living in two separate arrays; path_is_sensitive() below walks the
+ * living in two separate arrays; classify_path() below walks the
  * table once and dispatches on kind.
  *
- * path_is_sensitive() is called from av_behavior_check_openat/_unlink/
+ * classify_path() is called from av_behavior_check_open/_unlink/
  * _rename OUTSIDE behavior_lock (see those callers above), so
  * sensitive_lock is an entirely independent lock - no nesting with
  * behavior_lock or protected_lock is possible, and none of the write-
  * side paths (add/del/proc_write) touch either of those locks either.
+ *
+ * sensitive_lock serializes writers and the /proc listing. The path hooks
+ * in main.c match against the table from kprobe (atomic) context, where a
+ * mutex cannot be taken, so classify_path() reads it under RCU and
+ * entries are freed with kfree_rcu().
  */
 
 #define SENSITIVE_PATH_LEN PATH_MAX
 
 struct av_sensitive_entry {
   struct hlist_node node;
+  struct rcu_head rcu;
   int kind;
   char path[SENSITIVE_PATH_LEN];
 };
 
 static DEFINE_HASHTABLE(sensitive_table, TRUST_BITS);
 static DEFINE_MUTEX(sensitive_lock);
+
+/* The <kind> tokens of /proc/kernel_av_sensitive, indexed by
+ * AV_SENSITIVE_KIND_*. */
+static const char *const sensitive_kind_names[] = {
+    [AV_SENSITIVE_KIND_SUBSTRING] = "substring",
+    [AV_SENSITIVE_KIND_PREFIX] = "prefix",
+    [AV_SENSITIVE_KIND_FILE] = "file",
+    [AV_SENSITIVE_KIND_LOG_PREFIX] = "log-prefix",
+};
+
+static const char *sensitive_kind_name(int kind) {
+  if (kind < 0 || kind >= (int)ARRAY_SIZE(sensitive_kind_names))
+    return NULL;
+  return sensitive_kind_names[kind];
+}
+
+/* Returns the AV_SENSITIVE_KIND_* for a token, or -EINVAL. */
+static int sensitive_kind_parse(const char *tok) {
+  int i;
+
+  for (i = 0; i < (int)ARRAY_SIZE(sensitive_kind_names); i++) {
+    if (!strcasecmp(tok, sensitive_kind_names[i]))
+      return i;
+  }
+  return -EINVAL;
+}
 
 static u32 sensitive_key(const char *path) {
   return full_name_hash(NULL, path, strlen(path));
@@ -1129,9 +1165,12 @@ int av_behavior_sensitive_add(const char *path, int kind) {
   struct av_sensitive_entry *existing = NULL;
   struct av_sensitive_entry *e;
 
-  if (kind != AV_SENSITIVE_KIND_SUBSTRING && kind != AV_SENSITIVE_KIND_PREFIX)
+  if (!sensitive_kind_name(kind))
     return -EINVAL;
   if (path[0] != '/' || strlen(path) >= SENSITIVE_PATH_LEN)
+    return -EINVAL;
+  /* "/srv/keys/" would only log for the files in it, not kill. */
+  if (kind == AV_SENSITIVE_KIND_FILE && path[strlen(path) - 1] == '/')
     return -EINVAL;
 
   e = kmalloc(sizeof(*e), GFP_KERNEL);
@@ -1155,7 +1194,7 @@ int av_behavior_sensitive_add(const char *path, int kind) {
       return -EEXIST;
     }
   }
-  hash_add(sensitive_table, &e->node, sensitive_key(e->path));
+  hash_add_rcu(sensitive_table, &e->node, sensitive_key(e->path));
   mutex_unlock(&sensitive_lock);
 
   return 0;
@@ -1169,8 +1208,8 @@ int av_behavior_sensitive_del(const char *path) {
   mutex_lock(&sensitive_lock);
   hash_for_each_possible(sensitive_table, e, node, sensitive_key(path)) {
     if (!strcmp(e->path, path)) {
-      hash_del(&e->node);
-      kfree(e);
+      hash_del_rcu(&e->node);
+      kfree_rcu(e, rcu);
       ret = 0;
       break;
     }
@@ -1185,15 +1224,16 @@ static int sensitive_proc_show(struct seq_file *m, void *v) {
 
   mutex_lock(&sensitive_lock);
   /* One entry per line: "<kind> <path>\n", where <kind> is the
-   * "substring"/"prefix" token accepted by sensitive_proc_write()
+   * sensitive_kind_names[] token accepted by sensitive_proc_write()
    * below and by `avctl sensitive add ...`, so the output is a
    * round-trip-able input for the write side too - same shape
    * sig_proc_show()/trust_proc_show() use for their own save/load
    * cycles. */
   hash_for_each(sensitive_table, bkt, e, node) {
-    seq_printf(m, "%s %s\n",
-               e->kind == AV_SENSITIVE_KIND_PREFIX ? "prefix" : "substring",
-               e->path);
+    /* cppcheck-suppress uninitvar
+     * False positive: cppcheck can't expand hash_for_each(), which
+     * assigns e before running the body. */
+    seq_printf(m, "%s %s\n", sensitive_kind_name(e->kind), e->path);
   }
   mutex_unlock(&sensitive_lock);
   return 0;
@@ -1316,7 +1356,7 @@ static ssize_t sensitive_proc_write(struct file *file, const char __user *ubuf, 
       /* "add" takes an extra kind token before the path. Parse
        * <kind> off the front of `rest`, then re-strip whitespace so
        * `path` starts at the actual path byte. Reject if `kind` isn't
-       * one of the two recognized tokens, if the path portion is
+       * one of the recognized tokens, if the path portion is
        * missing or oversized - all rejections here are -EINVAL,
        * distinct from av_behavior_sensitive_add()'s own -EEXIST for a
        * duplicate. */
@@ -1332,12 +1372,9 @@ static ssize_t sensitive_proc_write(struct file *file, const char __user *ubuf, 
       memcpy(kind_tok, rest, kind_len);
       kind_tok[kind_len] = '\0';
 
-      if (!strcasecmp(kind_tok, "substring"))
-        kind = AV_SENSITIVE_KIND_SUBSTRING;
-      else if (!strcasecmp(kind_tok, "prefix"))
-        kind = AV_SENSITIVE_KIND_PREFIX;
-      else {
-        ret = -EINVAL;
+      kind = sensitive_kind_parse(kind_tok);
+      if (kind < 0) {
+        ret = kind;
         goto out;
       }
 
@@ -1416,8 +1453,8 @@ static void sensitive_table_destroy(void) {
 
   mutex_lock(&sensitive_lock);
   hash_for_each_safe(sensitive_table, bkt, tmp, e, node) {
-    hash_del(&e->node);
-    kfree(e);
+    hash_del_rcu(&e->node);
+    kfree_rcu(e, rcu);
   }
   mutex_unlock(&sensitive_lock);
 }
@@ -1433,15 +1470,21 @@ static void sensitive_table_destroy(void) {
  * 2. Documents the intent of each needle in one place, so an operator
  *    reading `avctl sensitive list` sees WHY each entry is there.
  *
- * kind = AV_SENSITIVE_KIND_SUBSTRING is the default for
- * home-directory-relative or already-anchored needles ("/etc/passwd",
- * "/.ssh/") whose bounded-substring match cannot false-positive on a
- * differently-suffixed path (see path_has_bounded_substring()'s
- * comment). kind = AV_SENSITIVE_KIND_PREFIX is used for short common
- * directory names ("/boot/", "/etc/ssh/", "/etc/sudoers.d/") where
- * a bare substring match would fire on any unrelated path containing
- * a directory literally named the same thing anywhere - same
- * reasoning that moved "/boot/" out of the substring set originally.
+ * kind = AV_SENSITIVE_KIND_SUBSTRING is the default for per-user
+ * credential directories ("/.ssh/"), which must match under any home.
+ * kind = AV_SENSITIVE_KIND_FILE is used for the account databases and
+ * sudo policy: the real file is a kill, the same name under another
+ * directory is only logged. Initramfs, image and chroot builders write
+ * their own copies (/tmp/mkinitcpio.XXXX/root/etc/passwd), and killing
+ * those breaks the build. The two prefix kinds are used for directory
+ * names where a bare substring match would fire on any unrelated path
+ * containing a directory named the same thing. "/boot/" and "/etc/ssh/"
+ * are AV_SENSITIVE_KIND_LOG_PREFIX because package updates routinely
+ * write, delete and rename there: killing the package manager or the
+ * rm/cp/install helpers its hooks run can leave a machine without a
+ * bootable kernel or without ssh, and the trust list does not exempt a
+ * process from this check. An operator who wants the kill back runs
+ * `avctl sensitive del /boot/`, then `avctl sensitive add prefix /boot/`.
  *
  * Duplicate entries here (should never happen - checked once by hand)
  * are refused at seed time with a warning, not a fatal init failure:
@@ -1455,21 +1498,21 @@ struct sensitive_default {
 
 static const struct sensitive_default sensitive_defaults[] = {
     /* --- Original pre-#62 entries --- */
-    { "/etc/passwd", AV_SENSITIVE_KIND_SUBSTRING },
-    { "/etc/shadow", AV_SENSITIVE_KIND_SUBSTRING },
+    { "/etc/passwd", AV_SENSITIVE_KIND_FILE },
+    { "/etc/shadow", AV_SENSITIVE_KIND_FILE },
     { "/.ssh/",      AV_SENSITIVE_KIND_SUBSTRING },
-    { "/boot/",      AV_SENSITIVE_KIND_PREFIX    },
+    { "/boot/",      AV_SENSITIVE_KIND_LOG_PREFIX },
 
     /* --- Added by #62 --- */
 
     /* Group-password hashes: exact analogue of /etc/shadow. */
-    { "/etc/gshadow", AV_SENSITIVE_KIND_SUBSTRING },
+    { "/etc/gshadow", AV_SENSITIVE_KIND_FILE },
 
     /* Root-authority databases. /etc/sudoers itself is a fixed file
-     * (substring), /etc/sudoers.d/ is a directory whose entries all
+     * (file), /etc/sudoers.d/ is a directory whose entries all
      * carry sudoers weight (prefix, not substring, so an unrelated
      * path with "sudoers.d" as a component elsewhere doesn't fire). */
-    { "/etc/sudoers",    AV_SENSITIVE_KIND_SUBSTRING },
+    { "/etc/sudoers",    AV_SENSITIVE_KIND_FILE },
     { "/etc/sudoers.d/", AV_SENSITIVE_KIND_PREFIX    },
 
     /* shadow(5) rotates old copies with a trailing '-' - same
@@ -1479,9 +1522,9 @@ static const struct sensitive_default sensitive_defaults[] = {
      * of-string after the match, and '-' is neither - "/etc/shadow"
      * on its own does NOT match "/etc/shadow-". Same reasoning for
      * /etc/passwd- and /etc/gshadow-. */
-    { "/etc/shadow-",  AV_SENSITIVE_KIND_SUBSTRING },
-    { "/etc/passwd-",  AV_SENSITIVE_KIND_SUBSTRING },
-    { "/etc/gshadow-", AV_SENSITIVE_KIND_SUBSTRING },
+    { "/etc/shadow-",  AV_SENSITIVE_KIND_FILE },
+    { "/etc/passwd-",  AV_SENSITIVE_KIND_FILE },
+    { "/etc/gshadow-", AV_SENSITIVE_KIND_FILE },
 
     /* User-level long-lived key/credential material - same shape as
      * the existing "/.ssh/" entry, matching under any home dir. */
@@ -1495,7 +1538,7 @@ static const struct sensitive_default sensitive_defaults[] = {
      * substring for the same reason /boot/ was moved out of the
      * substring set: "ssh" as a bare substring fires far too widely
      * (any path with an "ssh" component anywhere). */
-    { "/etc/ssh/", AV_SENSITIVE_KIND_PREFIX },
+    { "/etc/ssh/", AV_SENSITIVE_KIND_LOG_PREFIX },
 };
 
 #define NUM_SENSITIVE_DEFAULTS ARRAY_SIZE(sensitive_defaults)
@@ -1528,9 +1571,7 @@ static int sensitive_defaults_proc_show(struct seq_file *m, void *v) {
 
   for (i = 0; i < NUM_SENSITIVE_DEFAULTS; i++) {
     seq_printf(m, "%s %s\n",
-               sensitive_defaults[i].kind == AV_SENSITIVE_KIND_PREFIX
-                   ? "prefix"
-                   : "substring",
+               sensitive_kind_name(sensitive_defaults[i].kind),
                sensitive_defaults[i].path);
   }
   return 0;
@@ -1600,7 +1641,7 @@ static u32 pid_key(pid_t pid) { return (u32)pid; }
  * the table can never stay permanently full of untouchable entries,
  * because SOME entry is always the least-recently-touched one and
  * becomes evictable. A process actively triggering the checks that
- * record activity for it (openat/rename/exec - unlink is a read-only
+ * record activity for it (open/rename/exec - unlink is a read-only
  * find_entry() lookup and deliberately does not touch LRU order)
  * keeps refreshing its own last_touched and is never the eviction
  * target; only idle entries - the ones least likely to be mid-attack
@@ -1673,7 +1714,7 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
   if (e) {
     /* Hit: refresh LRU position here rather than inside find_entry(),
      * which stays free of writes - only the hooks that actually
-     * register activity for a pid (openat/rename/exec) should keep it
+     * register activity for a pid (open/rename/exec) should keep it
      * off the eviction block. */
     e->last_touched = jiffies;
     return e;
@@ -1705,8 +1746,8 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
 /* strstr() alone treats "/etc/passwd" as a substring match against
  * "/etc/passwd.bak", "/etc/passwd.new", or any other .../etc/passwd*
  * path - not just the real file. Since this feeds a heuristic that
- * can get a process killed (path_is_sensitive() below, via
- * av_behavior_check_openat()/_unlink()/_rename()), a backup/staging
+ * can get a process killed (classify_path() below, via
+ * av_behavior_check_open()/_unlink()/_rename()), a backup/staging
  * file with the real name as a prefix shouldn't count as touching
  * the sensitive path itself. Requires a '/' or end-of-string right
  * after the match - i.e. the matched segment has to be a complete
@@ -1727,10 +1768,32 @@ static bool path_has_bounded_substring(const char *path, const char *needle) {
   return false;
 }
 
-static bool path_is_sensitive(const char *path) {
+/* What one table entry makes of `path`. */
+static enum av_path_class sensitive_entry_class(const char *path,
+                                                const char *needle, int kind) {
+  size_t len = strlen(needle);
+  bool at_start = !strncmp(path, needle, len);
+
+  switch (kind) {
+  case AV_SENSITIVE_KIND_PREFIX:
+    return at_start ? AV_PATH_KILL : AV_PATH_NORMAL;
+  case AV_SENSITIVE_KIND_LOG_PREFIX:
+    return at_start ? AV_PATH_LOG : AV_PATH_NORMAL;
+  case AV_SENSITIVE_KIND_FILE:
+    if (at_start && (path[len] == '\0' || path[len] == '/'))
+      return AV_PATH_KILL;
+    return path_has_bounded_substring(path, needle) ? AV_PATH_LOG
+                                                    : AV_PATH_NORMAL;
+  default: /* AV_SENSITIVE_KIND_SUBSTRING */
+    return path_has_bounded_substring(path, needle) ? AV_PATH_KILL
+                                                    : AV_PATH_NORMAL;
+  }
+}
+
+static enum av_path_class classify_path(const char *path) {
   /* Same NULL-initializer workaround as hash_is_trusted() above. */
   struct av_sensitive_entry *e = NULL;
-  bool sensitive = false;
+  enum av_path_class cls = AV_PATH_NORMAL;
   int bkt;
 
   /* Walks every entry regardless of bucket: the match against a
@@ -1738,29 +1801,41 @@ static bool path_is_sensitive(const char *path) {
    * prefix scan against the caller's path, so bucketed hash lookup
    * on the entry's own key doesn't help - it would only pick out
    * duplicates of the caller's path itself, not entries the caller's
-   * path CONTAINS or STARTS WITH. Cost is O(entries), same class as
-   * the old two-array scan; TRUST_BITS gives 256 buckets over the
-   * ~15 seeded defaults plus whatever the operator adds, so even
-   * a nontrivial deployment fits well inside the sub-microsecond
-   * budget every caller here already sits in. */
-  mutex_lock(&sensitive_lock);
-  hash_for_each(sensitive_table, bkt, e, node) {
-    if (e->kind == AV_SENSITIVE_KIND_PREFIX) {
-      size_t len = strlen(e->path);
-      if (!strncmp(path, e->path, len)) {
-        sensitive = true;
-        break;
-      }
-    } else {
-      /* AV_SENSITIVE_KIND_SUBSTRING */
-      if (path_has_bounded_substring(path, e->path)) {
-        sensitive = true;
-        break;
-      }
+   * path CONTAINS or STARTS WITH. The highest class wins whatever the
+   * order, so a path matching both a kill and a log-only entry
+   * (/boot/x/.ssh/id) is a kill. */
+  rcu_read_lock();
+  hash_for_each_rcu(sensitive_table, bkt, e, node) {
+    cls = max(cls, sensitive_entry_class(path, e->path, e->kind));
+    if (cls == AV_PATH_KILL)
+      break;
+  }
+  rcu_read_unlock();
+  return cls;
+}
+
+enum av_path_class av_behavior_removal_class(const char *path) {
+  return path_is_pseudo_fs(path) ? AV_PATH_NORMAL : classify_path(path);
+}
+
+bool av_behavior_unrooted_is_flagged(const char *path) {
+  /* Same NULL-initializer workaround as hash_is_trusted() above. */
+  struct av_sensitive_entry *e = NULL;
+  bool flagged = false;
+  int bkt;
+
+  if (path_is_pseudo_fs(path))
+    return false;
+  rcu_read_lock();
+  hash_for_each_rcu(sensitive_table, bkt, e, node) {
+    if (e->kind == AV_SENSITIVE_KIND_SUBSTRING &&
+        path_has_bounded_substring(path, e->path)) {
+      flagged = true;
+      break;
     }
   }
-  mutex_unlock(&sensitive_lock);
-  return sensitive;
+  rcu_read_unlock();
+  return flagged;
 }
 
 static const char *path_basename(const char *path) {
@@ -1797,9 +1872,11 @@ static bool is_extension_append_rename(const char *old_path,
   return new_base[old_len] == '.';
 }
 
-/* Shared kill-and-log helper - same pid_task/rcu_read_lock/send_sig
- * pattern used in main.c's execve path, duplicated here rather than
- * shared across modules to keep behavior.c self-contained.
+/* Shared kill-and-log helper - like main.c's av_kill(), duplicated here
+ * rather than shared across modules to keep behavior.c self-contained.
+ * Always writes one record: killed, suppressed by the PID-1 guard or the
+ * protected list, or already gone. Like av_kill() it signals the process, so
+ * a tgid target works even when its leader has exited.
  *
  * SAFETY NET: never target PID 1, full stop, regardless of what
  * triggered detection. Killing init can panic the kernel outright.
@@ -1815,7 +1892,6 @@ static bool is_extension_append_rename(const char *old_path,
  * av_kill - see its comment for why. */
 static void kill_with_reason(struct pid *target_pid, const char *path,
                              const char *reason) {
-  struct task_struct *task;
   char *protected_path;
   char *esc_path;
   char esc_reason[512];
@@ -1828,8 +1904,8 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
    * formatted reason cannot silently regress this. esc_reason is
    * stack-sized: current reasons fit in ~64 bytes; the escaper
    * truncates safely regardless. */
-  esc_path = kmalloc(PATH_MAX, GFP_KERNEL);
-  log_path = esc_path ? av_escape_log_str(path, esc_path, PATH_MAX)
+  esc_path = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
+  log_path = esc_path ? av_escape_log_path(path, esc_path)
                       : "<path-escape-oom>";
   av_escape_log_str(reason, esc_reason, sizeof(esc_reason));
 
@@ -1851,9 +1927,9 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
   protected_path = kmalloc(PATH_MAX, GFP_KERNEL);
 
   if (av_behavior_target_is_protected(target_pid, protected_path, PATH_MAX)) {
-    char *esc_prot = kmalloc(PATH_MAX, GFP_KERNEL);
+    char *esc_prot = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
     const char *log_prot = esc_prot && protected_path
-        ? av_escape_log_str(protected_path, esc_prot, PATH_MAX)
+        ? av_escape_log_path(protected_path, esc_prot)
         : (protected_path ? "<path-escape-oom>" : "?");
     pr_alert("kernel-av: event=suppressed action=none type=behavioral "
              "path=\"%s\" reason=\"%s\" pid=%d protected_exe=\"%s\"\n",
@@ -1865,15 +1941,49 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
   }
   kfree(protected_path);
 
-  rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
+  /* kill_pid(), not send_sig(): send_sig() is directed at one thread, and
+   * to a group leader that has already exited (a zombie, still the task a
+   * tgid pid names while other threads run) it does not start a group exit,
+   * so the rest of the process would carry on. kill_pid() picks a live
+   * thread. priv=1: this is the module acting, not a signal from user
+   * space.
+   *
+   * -ESRCH: this runs in a worker, and by now the process exited by itself
+   * or another worker killed it. What it did still happened, so record it,
+   * but without claiming a kill. */
+  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH)
     pr_alert("kernel-av: event=detected action=kill type=behavioral "
              "path=\"%s\" reason=\"%s\" pid=%d\n",
              log_path, esc_reason, pid_nr(target_pid));
-    send_sig(SIGKILL, task, 0);
-  }
-  rcu_read_unlock();
+  else
+    pr_alert("kernel-av: event=detected action=none target=exited "
+             "type=behavioral path=\"%s\" reason=\"%s\" pid=%d\n",
+             log_path, esc_reason, pid_nr(target_pid));
+  kfree(esc_path);
+}
+
+/* AV_PATH_LOG: record the access and let the process go on. Rate limited,
+ * since nothing stops the process from repeating it. `oldpath` is the source
+ * of a rename (either end can be the sensitive one), NULL otherwise. */
+static void log_sensitive(struct pid *target_pid, const char *oldpath,
+                          const char *path, const char *reason) {
+  char *esc_path = kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL);
+  char *esc_old = oldpath ? kmalloc(AV_LOG_PATH_LEN, GFP_KERNEL) : NULL;
+  const char *log_path = esc_path ? av_escape_log_path(path, esc_path)
+                                  : "<path-escape-oom>";
+
+  if (oldpath)
+    pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
+                        "path=\"%s\" oldpath=\"%s\" reason=\"%s\" pid=%d\n",
+                        log_path,
+                        esc_old ? av_escape_log_path(oldpath, esc_old)
+                                : "<path-escape-oom>",
+                        reason, pid_nr(target_pid));
+  else
+    pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
+                        "path=\"%s\" reason=\"%s\" pid=%d\n",
+                        log_path, reason, pid_nr(target_pid));
+  kfree(esc_old);
   kfree(esc_path);
 }
 
@@ -1881,7 +1991,7 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
  * have since exited. Runs from process context (workqueue), so it may
  * sleep - but it must NOT hold behavior_lock across the whole table:
  * that mutex is also taken by every detection hook
- * (av_behavior_check_openat()/_unlink()/_rename(),
+ * (av_behavior_check_open()/_unlink()/_rename(),
  * av_behavior_record_exec()), so one long sweep and all live detection
  * are mutually exclusive, for a hold time that scales with
  * tracked-process count - exactly what a fork-heavy workload inflates
@@ -2124,55 +2234,76 @@ void av_behavior_record_exec(pid_t pid, const char *path,
   mutex_unlock(&behavior_lock);
 }
 
-void av_behavior_check_openat(pid_t pid, const char *path, int flags,
-                              struct pid *target_pid) {
+void av_behavior_check_open(pid_t pid, const char *path, const char *outside,
+                            struct pid *target_pid) {
   struct av_behavior_entry *e;
-  bool sensitive;
-  bool rapid = false;
-
-  /* Read-only opens aren't interesting for either heuristic here. */
-  if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
-    return;
-
   /* Pseudo-filesystem/device paths never count toward either
    * heuristic - see the comment on excluded_path_prefixes for why. */
-  if (path_is_pseudo_fs(path))
-    return;
+  bool pseudo = path_is_pseudo_fs(path);
+  enum av_path_class cls = pseudo ? AV_PATH_NORMAL : classify_path(path);
+  const char *logged = path;
+  bool rapid = false;
 
-  sensitive = path_is_sensitive(path);
+  /* As in av_behavior_check_rename(): the name seen from outside a chroot
+   * counts for this check only, not for the exclusions below. */
+  if (outside && !path_is_pseudo_fs(outside)) {
+    enum av_path_class outside_cls = classify_path(outside);
 
-  mutex_lock(&behavior_lock);
-  e = get_or_create_entry(pid);
-  if (e && !e->trusted && !path_is_rapid_write_noise(path)) {
-    /* Rapid-write counting is skipped ENTIRELY for a trusted
-     * process (see behavior.h) or a cache/journal-shaped path -
-     * not just given a higher threshold. The sensitive-path check
-     * above still applies regardless; only the volume-based signal
-     * is exempted. */
-    u32 path_hash = full_name_hash(NULL, path, strlen(path));
-    unsigned int in_window = sliding_window_note(
-        path_hash, jiffies, (unsigned int)write_open_window_ms,
-        e->recent_path_hashes,
-        e->recent_path_jiffies, MAX_TRACKED_PATHS, &e->recent_path_next,
-        &e->recent_path_filled);
-
-    if (in_window > (unsigned int)write_open_threshold)
-      rapid = true;
+    if (outside_cls > cls) {
+      cls = outside_cls;
+      logged = outside;
+    }
   }
-  mutex_unlock(&behavior_lock);
 
-  if (sensitive)
-    kill_with_reason(target_pid, path, "write-intent open of sensitive path");
+  if (!pseudo) {
+    mutex_lock(&behavior_lock);
+    e = get_or_create_entry(pid);
+    if (e && !e->trusted && !path_is_rapid_write_noise(path)) {
+      /* Rapid-write counting is skipped ENTIRELY for a trusted
+       * process (see behavior.h) or a cache/journal-shaped path -
+       * not just given a higher threshold. The sensitive-path check
+       * above still applies regardless; only the volume-based signal
+       * is exempted. */
+      u32 path_hash = full_name_hash(NULL, path, strlen(path));
+      unsigned int in_window = sliding_window_note(
+          path_hash, jiffies, (unsigned int)write_open_window_ms,
+          e->recent_path_hashes, e->recent_path_jiffies, MAX_TRACKED_PATHS,
+          &e->recent_path_next, &e->recent_path_filled);
+
+      if (in_window > (unsigned int)write_open_threshold)
+        rapid = true;
+    }
+    mutex_unlock(&behavior_lock);
+  }
+
+  /* A log-only path still counts toward the volume heuristic. */
+  if (cls == AV_PATH_LOG)
+    log_sensitive(target_pid, NULL, logged,
+                  "write-intent open of sensitive path");
+
+  /* cppcheck-suppress knownConditionTrueFalse
+   * False positive: cppcheck can't expand the hash_for_each() in
+   * classify_path(), so it thinks the class never changes. */
+  if (cls == AV_PATH_KILL)
+    kill_with_reason(target_pid, logged,
+                     "write-intent open of sensitive path");
   else if (rapid)
     kill_with_reason(target_pid, path,
                      "rapid file modification (possible ransomware pattern)");
 }
 
 void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
+  enum av_path_class cls;
+
   if (path_is_pseudo_fs(path))
     return;
-  if (path_is_sensitive(path))
+  cls = classify_path(path);
+  /* cppcheck-suppress knownConditionTrueFalse
+   * Same false positive as in av_behavior_check_open() above. */
+  if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "deletion of sensitive path");
+  else if (cls == AV_PATH_LOG)
+    log_sensitive(target_pid, NULL, path, "deletion of sensitive path");
 }
 
 /* ---- exec identity: the self-delete heuristic (#230) ----
@@ -2455,9 +2586,13 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid) {
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside,
+                              struct pid *target_pid) {
   struct av_behavior_entry *e;
-  bool sensitive;
+  const char *logged_old = oldpath;
+  const char *logged = newpath;
+  enum av_path_class cls, outside = AV_PATH_NORMAL;
   bool rapid = false;
 
   /* Sensitive-path check applies to either end - renaming FROM a
@@ -2470,10 +2605,25 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * detection of the genuinely sensitive newpath just because oldpath
    * happened to match /dev/ - the two paths are independent, and a
    * pseudo-fs match on one end says nothing about the other end. */
-  sensitive = path_is_sensitive(oldpath) || path_is_sensitive(newpath);
+  cls = max(classify_path(oldpath), classify_path(newpath));
+
+  /* The names seen from outside a chroot count for this check only. The
+   * exclusions below must not see them: a chroot under a "/.cache/"
+   * directory would exempt every rename made inside it. */
+  if (old_outside)
+    outside = classify_path(old_outside);
+  if (new_outside)
+    outside = max(outside, classify_path(new_outside));
+  if (outside > cls) {
+    cls = outside;
+    if (old_outside)
+      logged_old = old_outside;
+    if (new_outside)
+      logged = new_outside;
+  }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
-   * heuristic - same reasoning as av_behavior_check_openat. Checked on
+   * heuristic - same reasoning as av_behavior_check_open. Checked on
    * BOTH ends: a rename touching /proc, /sys, or /dev on either side
    * isn't a meaningful signal for that heuristic. This only gates the
    * rapid-rename counter below, never the sensitive-path check above. */
@@ -2484,7 +2634,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
         !path_is_pseudo_fs(newpath) && !path_is_rapid_write_noise(oldpath) &&
         !path_is_rapid_write_noise(newpath)) {
       /* Same true-sliding-window + distinct-source-file dedup pattern
-       * as av_behavior_check_openat's write-open counter, just with
+       * as av_behavior_check_open's write-open counter, just with
        * its own independent ring-buffer fields - see the struct
        * comment. Trust and cache/journal-shaped-path exemptions are
        * identical too: they skip ONLY this volume-based signal, the
@@ -2502,8 +2652,13 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
     mutex_unlock(&behavior_lock);
   }
 
-  if (sensitive)
-    kill_with_reason(target_pid, newpath, "rename involving sensitive path");
+  /* A log-only path still counts toward the rename heuristic. */
+  if (cls == AV_PATH_LOG)
+    log_sensitive(target_pid, logged_old, logged,
+                  "rename involving sensitive path");
+
+  if (cls == AV_PATH_KILL)
+    kill_with_reason(target_pid, logged, "rename involving sensitive path");
   else if (rapid)
     kill_with_reason(
         target_pid, newpath,

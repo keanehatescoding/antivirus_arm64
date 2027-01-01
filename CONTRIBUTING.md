@@ -112,22 +112,23 @@ best avoided — particularly right before a tag.
   This one's non-negotiable, not stylistic — an early version hashed
   inline in the kprobe handler and left the kernel in a bad state after
   every `execve` (see the `v0.1.0` note at the top of `av/main.c`).
-- The netlink `genl_family` layout and the hooked syscall symbol names
+- The netlink `genl_family` layout and the hooked kernel symbol names
   are both kernel-version-sensitive. That's exactly what the
   `build-matrix.yml` matrix exists to catch — "works on my kernel" isn't
   enough on its own.
-- arm64 only, for now — the behavioral hooks resolve `__arm64_sys_openat`
-  / `__arm64_sys_unlinkat` / `__arm64_sys_renameat[2]` by symbol name and
-  read syscall args out of `pt_regs.regs[]`. Porting to x86_64 means
-  finding the equivalent `__x64_sys_*` symbols and the
-  `di`/`si`/`dx`/`r10`/`r8`/`r9` register mapping throughout (and
-  reinstating the raw `unlink(2)`/`rename(2)` kprobes — arm64 doesn't
-  have those syscalls, only the `*at()` variants), not just a
-  `Makefile` tweak. The exec hook is the exception: since issue #94 it
+- arm64 only, for now — some handlers read arguments out of
+  `pt_regs.regs[]`, and the hooks are chosen for what arm64 allows to be
+  probed: the open hook uses `vfs_open`/`finish_open` because
+  `security_file_open` cannot be probed there. The unlink/rename hooks
+  (`security_path_*`, which need `CONFIG_SECURITY_PATH=y`) are arch-neutral
+  apart from
+  `av_path_hook_check()`'s syscall numbers, and so is the exec hook: it
   probes the kernel's own exec path (`bprm_execve`, falling back to
   `security_bprm_check`) — arch-independent symbols either way — and
   reads only `regs->regs[0]` (the AAPCS64 first argument), so porting it
   is one register read.
+- Don't add hooks on system calls' `__arm64_sys_*` wrappers: io_uring and
+  32-bit calls bypass them.
 
 ## Adding or changing YARA rules
 

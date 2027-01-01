@@ -122,12 +122,9 @@ via kprobes and talks to the avd userspace daemon over netlink for
 anything heavier. Ships as DKMS source and is rebuilt automatically
 against every installed kernel.
 
-arm64 only as shipped - the behavioral hooks resolve __arm64_sys_*
-syscall symbols by name; x86_64 needs source changes for the __x64_sys_*
-equivalents (and reinstates the raw unlink(2)/rename(2) kprobes, which
-arm64 doesn't have - see av/main.c). The exec hook itself is
-arch-independent (bprm_execve, or security_bprm_check as a fallback) and
-needs no kernel config beyond CONFIG_KPROBES=y.
+arm64 only as shipped - the hooks are chosen for what arm64 kernels allow to
+be probed, and one reads arm64 registers. Needs a kernel with CONFIG_KPROBES=y
+and CONFIG_SECURITY_PATH=y (set wherever AppArmor or Landlock is).
 
 %package -n hyprav-gui
 Summary:        GTK4 management console for HyprAV
