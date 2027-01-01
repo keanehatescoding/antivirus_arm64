@@ -1,5 +1,9 @@
 """Dashboard page - avd's STATUS plus a summary of state read via
-`avctl save -` (signature/trust/protected counts, current policy)."""
+`avctl save -` (signature/trust/protected counts, current policy).
+
+Partial address of #103: fanotify acceptance/denial counters are now
+visible on the dashboard alongside overflows. Issue #103 also includes
+fuzzing targets and other requirements implemented separately."""
 import gi
 
 gi.require_version("Gtk", "4.0")
