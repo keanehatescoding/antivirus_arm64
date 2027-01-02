@@ -7405,10 +7405,9 @@ static bool restore_name_is(int pfd, const char *base, int fd) {
          st.st_dev == cur.st_dev && st.st_ino == cur.st_ino;
 }
 
-/* Makes a copy that a failed restore could not remove useless to others: it
- * may have its original owner and mode already, set-uid included. Back to
- * avd's own user first, as any other owner could undo the chmod. Returns 0, or
- * an errno. */
+/* Makes the copy of a failed restore useless to others: it may have its
+ * original owner and mode already, set-uid included. Back to avd's own user
+ * first, as any other owner could undo the chmod. Returns 0, or an errno. */
 static int restore_lock_down(int fd) {
   int rc = fchown(fd, geteuid(), getegid()) != 0 ? errno : 0;
 
@@ -7431,9 +7430,10 @@ static int restore_lock_down(int fd) {
  * there.
  *
  * Called without the inode held, as copying can take long and nothing here
- * changes the quarantined file. `checked`, if not NULL, is its state when
- * restore_setid_ok() found set-uid/set-gid safe to give back: it must still be
- * the same once everything is copied. */
+ * changes the quarantined file. `checked` is its state before, for
+ * set-uid/set-gid when restore_setid_ok() found them safe to give back: it must
+ * still be the same once everything is copied, or the copy may be a mix of old
+ * and new content. */
 static int restore_by_copy(int qfd, int pfd, const char *base,
                            const struct quarantine_meta *meta,
                            const struct stat *checked,
@@ -7468,9 +7468,8 @@ static int restore_by_copy(int qfd, int pfd, const char *base,
   rc = restore_copy_data(qfd, cfd, start);
   if (rc != 0)
     goto fail;
-  if (checked && (fstat(qfd, &st) != 0 ||
-                  st.st_ctim.tv_sec != checked->st_ctim.tv_sec ||
-                  st.st_ctim.tv_nsec != checked->st_ctim.tv_nsec)) {
+  if (fstat(qfd, &st) != 0 || st.st_ctim.tv_sec != checked->st_ctim.tv_sec ||
+      st.st_ctim.tv_nsec != checked->st_ctim.tv_nsec) {
     rc = ESTALE;
     goto fail;
   }
@@ -7518,22 +7517,25 @@ static int restore_by_copy(int qfd, int pfd, const char *base,
   return cfd;
 
 fail:
-  /* Only our own file: the directory's owner may have put another there. One
-   * put there between the check and the unlink would be lost, as no call
-   * unlinks a name only if it is still a given inode. */
-  if (named && restore_name_is(pfd, base, cfd))
-    unlinkat(pfd, base, 0);
-  /* Still somewhere if that owner renamed it or made another link to it. */
-  if (named && (fstat(cfd, &st) != 0 || st.st_nlink != 0)) {
+  if (named) {
+    /* Even if it can be removed: a process that has it open could still run
+     * it. */
     int lock_rc = restore_lock_down(cfd);
 
-    fprintf(stderr,
-            "avd: quarantine restore: a copy of \"%s\" may be left on "
-            "its original filesystem, %s%s\n",
-            esc_dest,
-            lock_rc ? "and could not be locked down: "
-                    : "with all its permissions removed",
-            lock_rc ? strerror(lock_rc) : "");
+    /* Only our own file: the directory's owner may have put another there. One
+     * put there between the check and the unlink would be lost, as no call
+     * unlinks a name only if it is still a given inode. */
+    if (restore_name_is(pfd, base, cfd))
+      unlinkat(pfd, base, 0);
+    /* Still somewhere if that owner renamed it or made another link to it. */
+    if (fstat(cfd, &st) != 0 || st.st_nlink != 0)
+      fprintf(stderr,
+              "avd: quarantine restore: a copy of \"%s\" may be left on "
+              "its original filesystem, %s%s\n",
+              esc_dest,
+              lock_rc ? "and could not be locked down: "
+                      : "with all its permissions removed",
+              lock_rc ? strerror(lock_rc) : "");
   }
   if (cfd >= 0)
     close(cfd);
@@ -7705,8 +7707,8 @@ static const char *quarantine_restore(const char *id) {
         return "the file could not be moved back - it is still quarantined, "
                "see avd's log";
       }
-      cfd = restore_by_copy(qfd, pfd, base, &meta, setid ? &qst : NULL, &start,
-                            esc_dest, &outcome, &err);
+      cfd = restore_by_copy(qfd, pfd, base, &meta, &qst, &start, esc_dest,
+                            &outcome, &err);
       close(qfd);
       if (cfd < 0) {
         close(pfd);
