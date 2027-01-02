@@ -220,13 +220,13 @@ fi
 # stdout is a file here, as it is a socket under systemd. Its lines have to
 # come out when they are written, not when avd exits: the scan workers take
 # the same setting over, and what a killed one still held back would be lost.
+# Compared with a line on stderr, which is never held back.
 SOCK_LINE=$(grep -nm1 '^avd: control socket: ' "$BUILD_DIR/out" | cut -d: -f1)
-REG_LINE=$(grep -nEm1 'could not resolve family|failed to register with|registered with kernel module' \
-    "$BUILD_DIR/out" | cut -d: -f1)
-if [ -n "$SOCK_LINE" ] && [ -n "$REG_LINE" ] && [ "$SOCK_LINE" -lt "$REG_LINE" ]; then
+ERR_LINE=$(grep -nFm1 'total compile error(s)' "$BUILD_DIR/out" | cut -d: -f1)
+if [ -n "$SOCK_LINE" ] && [ -n "$ERR_LINE" ] && [ "$SOCK_LINE" -lt "$ERR_LINE" ]; then
     pass "avd's log lines are written out one by one"
 else
-    fail "avd holds its log lines back (line '$SOCK_LINE', expected before '$REG_LINE')"
+    fail "avd holds its log lines back (line '$SOCK_LINE', expected before '$ERR_LINE')"
 fi
 
 echo
