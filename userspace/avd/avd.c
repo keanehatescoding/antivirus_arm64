@@ -2567,6 +2567,10 @@ static uint64_t scanproc_child_granted;
 static uint64_t scanproc_child_hint;
 static struct timespec scanproc_child_deadline;
 static bool scanproc_child_have_deadline;
+/* The daemon's own fstat() of the file, for scan_fstat(). */
+static struct stat scanproc_child_st;
+static bool scanproc_child_have_st;
+static bool scanproc_child_used_st;
 
 /* How much of the request's remaining time is held back from the YARA
  * stage so the worker can reply before the deadline that kills it.
@@ -2587,6 +2591,30 @@ static int64_t scanproc_remaining_ns(const struct timespec *deadline,
     return INT64_MAX;
   return (int64_t)(deadline->tv_sec - now->tv_sec) * 1000000000LL +
          (int64_t)(deadline->tv_nsec - now->tv_nsec);
+}
+
+/* fstat() of the file being scanned. A FUSE file system mounted without
+ * allow_other (an AppImage started by root, say) lets a worker's user read
+ * the descriptor it was given but not fstat() it. The daemon's result then
+ * stands in for it. That one is from before the scan, so the reply says it
+ * was used and the daemon looks for changes itself, see scan_dispatch(). */
+static int scan_fstat(int fd, struct stat *st) {
+  if (fstat(fd, st) == 0)
+    return 0;
+  if (!scanproc_child_mode || !scanproc_child_have_st)
+    return -1;
+  *st = scanproc_child_st;
+  scanproc_child_used_st = true;
+  return 0;
+}
+
+/* Whether the content may have changed between two fstat()s of a file. */
+static bool scan_stat_changed(const struct stat *a, const struct stat *b) {
+  return a->st_size != b->st_size ||
+         a->st_mtim.tv_sec != b->st_mtim.tv_sec ||
+         a->st_mtim.tv_nsec != b->st_mtim.tv_nsec ||
+         a->st_ctim.tv_sec != b->st_ctim.tv_sec ||
+         a->st_ctim.tv_nsec != b->st_ctim.tv_nsec;
 }
 
 /* YARA timeout for the scan in progress. In the daemon it is the plain
@@ -2716,7 +2744,8 @@ static void scan_core(int fd, const char *path, const char *sha256_hex,
   /* (uid_t)-1 (never a real uid) if the fstat() fails - callers treat
    * that as "owner unknown", visible to root only. See struct
    * verdict_record's uid field comment. */
-  uid_t owner_uid = fstat(fd, &owner_st) == 0 ? owner_st.st_uid : (uid_t)-1;
+  uid_t owner_uid =
+      scan_fstat(fd, &owner_st) == 0 ? owner_st.st_uid : (uid_t)-1;
   /* SHA256 size gate (issue #3): sha256_fd() used to stream the whole
    * file with no timeout, unlike YARA (avd_scan_timeout_secs) and
    * fuzzy/TLSH (MAX_FUZZY_TLSH_FILE_SIZE). Two layers now, mirroring
@@ -2855,11 +2884,10 @@ static void scan_core(int fd, const char *path, const char *sha256_hex,
     out->incomplete = true;
   } else {
     struct stat yara_st;
-    struct timespec pre_mtim = {0, 0};
-    struct timespec pre_ctim = {0, 0};
+    struct stat pre_st;
     size_t scan_len = 0;
 
-    if (fstat(fd, &yara_st) != 0) {
+    if (scan_fstat(fd, &yara_st) != 0) {
       fprintf(stderr, "avd: fstat(\"%s\") before YARA scan failed: %s - "
                       "failing open\n",
               path, strerror(errno));
@@ -2883,8 +2911,7 @@ static void scan_core(int fd, const char *path, const char *sha256_hex,
        * captured here, before the copy, so anything a concurrent writer
        * changes during the read-and-scan window compares unequal even
        * when the size is untouched. */
-      pre_mtim = yara_st.st_mtim;
-      pre_ctim = yara_st.st_ctim;
+      pre_st = yara_st;
       /* Aggregate memory bound: one snapshot can reach the per-file cap
        * and scans run concurrently, so reserve before malloc()'ing.
        * Denied means the daemon is already holding a budget's worth of
@@ -2927,7 +2954,7 @@ static void scan_core(int fd, const char *path, const char *sha256_hex,
           /* Vanished, truncated to empty, or unreadable before the
            * first byte: no content to match on. Incomplete unless the
            * file really is empty now. */
-          if (fstat(fd, &yara_st) != 0 || yara_st.st_size != 0)
+          if (scan_fstat(fd, &yara_st) != 0 || yara_st.st_size != 0)
             out->incomplete = true;
         } else {
           ret = yr_rules_scan_mem(compiled_rules, snap, total, 0,
@@ -2960,12 +2987,8 @@ static void scan_core(int fd, const char *path, const char *sha256_hex,
            * (size alone would bless that mixed copy as complete). Any of
            * the three means the result no longer reflects the file - say
            * so rather than reporting it as complete. */
-          if (total != scan_len || fstat(fd, &yara_st) != 0 ||
-              yara_st.st_size != (off_t)scan_len ||
-              yara_st.st_mtim.tv_sec != pre_mtim.tv_sec ||
-              yara_st.st_mtim.tv_nsec != pre_mtim.tv_nsec ||
-              yara_st.st_ctim.tv_sec != pre_ctim.tv_sec ||
-              yara_st.st_ctim.tv_nsec != pre_ctim.tv_nsec) {
+          if (total != scan_len || scan_fstat(fd, &yara_st) != 0 ||
+              scan_stat_changed(&pre_st, &yara_st)) {
             fprintf(stderr,
                     "avd: YARA scan of \"%s\" raced a file change "
                     "(scanned %zu of %zu bytes) - marking incomplete\n",
@@ -3199,6 +3222,8 @@ struct scanproc_req {
   int64_t deadline_sec;   /* the request's absolute deadline, in the */
   int64_t deadline_nsec;  /* system-wide CLOCK_MONOTONIC; 0 = none */
   uint8_t on_demand;
+  uint8_t have_st; /* `st` is the daemon's fstat() of the file */
+  struct stat st;
   char path[PATH_MAX];
   char sha256_hex[65];
 };
@@ -3206,10 +3231,11 @@ struct scanproc_req {
 struct scanproc_resp {
   uint32_t magic;
   uint32_t kind; /* SCANPROC_MSG_RESULT or SCANPROC_MSG_RELEASE */
-  uint32_t owner_uid; /* (uint32_t)-1 if the worker's fstat() failed */
+  uint32_t owner_uid; /* (uint32_t)-1 if scan_fstat() failed */
   int32_t score;
   uint8_t verdict;
   uint8_t incomplete;
+  uint8_t used_st; /* the worker had to use the request's `st` */
   char rule_name[AV_RULE_NAME_MAXLEN + 1];
   char sha256_hex[65];
   uint64_t grant_bytes; /* GRANT_REQ (needed) / GRANT_RESP (approved) */
@@ -3529,6 +3555,9 @@ static void scanproc_child_main(int sfd, pid_t parent,
                                    req.deadline_nsec < 1000000000L;
     scanproc_child_deadline.tv_sec = (time_t)req.deadline_sec;
     scanproc_child_deadline.tv_nsec = (long)req.deadline_nsec;
+    scanproc_child_have_st = req.have_st != 0;
+    scanproc_child_st = req.st;
+    scanproc_child_used_st = false;
 
     scan_core(fd, req.path, req.sha256_hex, req.pid, req.on_demand != 0,
               &result, &owner_uid);
@@ -3541,6 +3570,7 @@ static void scanproc_child_main(int sfd, pid_t parent,
     resp.score = (int32_t)result.score;
     resp.verdict = result.verdict;
     resp.incomplete = result.incomplete ? 1 : 0;
+    resp.used_st = scanproc_child_used_st ? 1 : 0;
     snprintf(resp.rule_name, sizeof(resp.rule_name), "%s", result.rule_name);
     snprintf(resp.sha256_hex, sizeof(resp.sha256_hex), "%s",
              result.sha256_hex);
@@ -4953,7 +4983,7 @@ static bool scanproc_resp_valid(struct scanproc_resp *r) {
   size_t len;
 
   if (r->magic != SCANPROC_MAGIC || r->kind != SCANPROC_MSG_RESULT ||
-      r->incomplete > 1)
+      r->incomplete > 1 || r->used_st > 1)
     return false;
   if (r->verdict != AV_VERDICT_CLEAN && r->verdict != AV_VERDICT_MALICIOUS)
     return false;
@@ -5094,6 +5124,10 @@ again:
   req.on_demand = on_demand ? 1 : 0;
   req.granted = 0; /* worker asks for bytes at allocation time */
   req.inflight_hint = need ? yara_snapshot_inflight_bytes() : 0;
+  if (have_st) {
+    req.have_st = 1;
+    req.st = st;
+  }
   /* The worker derives its YARA timeout from this when YARA starts. */
   req.deadline_sec = (int64_t)dl.tv_sec;
   req.deadline_nsec = (int64_t)dl.tv_nsec;
@@ -5120,6 +5154,19 @@ again:
     out->verdict = resp.verdict;
     out->score = resp.score;
     out->incomplete = resp.incomplete != 0;
+    if (resp.used_st) {
+      struct stat now_st;
+
+      /* The worker could not see a change during the scan: look here. */
+      if (!have_st || fstat(fd, &now_st) != 0 ||
+          scan_stat_changed(&st, &now_st)) {
+        fprintf(stderr,
+                "avd: \"%s\" changed while it was scanned - marking "
+                "incomplete\n",
+                path);
+        out->incomplete = true;
+      }
+    }
     snprintf(out->rule_name, sizeof(out->rule_name), "%s", resp.rule_name);
     /* A hash the kernel already computed is authoritative. */
     snprintf(out->sha256_hex, sizeof(out->sha256_hex), "%s",
