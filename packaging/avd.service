@@ -18,13 +18,12 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 
-# Deliberately root, deliberately unsandboxed (no ProtectSystem=,
-# ProtectHome=, DynamicUser=, etc.): avd's whole job is reading
-# arbitrary files anywhere on the system (whatever a process just
-# exec'd could be anywhere) and rename()/chmod()'ing malicious ones
-# into quarantine - a privileged, system-wide daemon by nature, not
-# something that can be usefully confined behind a restricted
-# filesystem view without breaking the thing it exists to do.
+# Deliberately root, and deliberately without a restricted view of the
+# filesystem (no ProtectSystem=, ProtectHome=, DynamicUser=, etc.): avd's
+# whole job is reading arbitrary files anywhere on the system (whatever a
+# process just exec'd could be anywhere) and moving malicious ones into
+# quarantine. What is limited is which capabilities and system calls it has,
+# and that none of it is used to parse the files (below).
 User=root
 # The BINDIR and SYSCONFDIR tokens below (wrapped in "at" signs, own
 # comment to keep them out of any line the install target's sed
@@ -34,6 +33,45 @@ User=root
 # directly. Keep in sync with the paths that target actually installs
 # to.
 ExecStart=@BINDIR@/avd @SYSCONFDIR@/rules @SYSCONFDIR@/fuzzy_hashes.txt /var/lib/av-quarantine @SYSCONFDIR@/tlsh_hashes.txt
+
+# Parse nothing as root (#102): scanned files, rules and corpora are read by
+# processes that run as "nobody" with no capabilities and their own system
+# call filter. See "Under the shipped unit" in docs/avd-socket-protocol.md,
+# also for how to give them a user of their own.
+#
+# 16 workers: one for each scan that can run at the same time (8 for the
+# kernel module, 4 for the exec gate, 4 from avctl and the GUI). If you raise
+# AVD_SCAN_THREADS or AVD_FANOTIFY_THREADS, raise this too.
+#
+# To go back to scanning in avd itself, as root, `systemctl edit avd.service`:
+#   [Service]
+#   Environment=AVD_SCAN_PROCS=0 AVD_SCAN_PROCS_HARDEN=0
+Environment=AVD_SCAN_PROCS=16
+Environment=AVD_SCAN_PROCS_HARDEN=1
+Environment=AVD_SCAN_PROCS_USER=nobody
+
+# What avd and the processes it starts can ever hold. The first line is what
+# the daemon keeps (DC_KEEP in userspace/avd/daemon_caps.h says what for). The
+# second is for start-up only, and avd gives it up: CAP_SETUID, CAP_SETGID and
+# CAP_SETPCAP turn a process into a worker (only the supervisor, which starts
+# replacements, keeps them), and CAP_SYS_ADMIN is for the exec gate's
+# fanotify_init().
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL CAP_NET_ADMIN CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_ADMIN
+# Needed, though root has every capability above anyway: with User=root,
+# NoNewPrivileges= and SystemCallFilter= together, systemd starts a service
+# without CAP_SETUID unless it is listed here (seen with systemd 255 to 259),
+# and no worker could then give up root.
+AmbientCapabilities=CAP_SETUID
+NoNewPrivileges=yes
+
+# The outermost filter: it covers start-up and every process of the unit, so
+# it is wider than the filters avd puts on itself and on its workers, which
+# still apply. A call that is not listed kills the process that made it, also
+# with AVD_DAEMON_SECCOMP=log.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service seccomp fanotify_init fanotify_mark
+SystemCallFilter=~@aio @keyring @memlock @resources userfaultfd
 
 Restart=on-failure
 RestartSec=5

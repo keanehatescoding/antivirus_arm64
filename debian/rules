@@ -57,7 +57,7 @@ override_dh_fixperms:
 	chmod 0700 debian/hyprav/var/lib/av-quarantine
 
 # hyprav's own install intentionally doesn't enable/start avd.service -
-# it scans and quarantines files system-wide as root, unsandboxed (see
+# it scans and quarantines files system-wide as root (see
 # packaging/avd.service's comments and the top-level README); a fresh
 # install shouldn't silently turn that on. Debian's dh_installsystemd
 # defaults to enable+start, so override that default explicitly rather

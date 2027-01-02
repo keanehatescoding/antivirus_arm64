@@ -204,7 +204,7 @@ fi
 DIR="$BUILD_DIR/one"
 mkdir "$BUILD_DIR/quarantine"
 : > "$BUILD_DIR/corpus"
-timeout -k 5 10 stdbuf -oL "$AVD_DIR/avd" "$DIR" "$BUILD_DIR/corpus" \
+timeout -k 5 10 "$AVD_DIR/avd" "$DIR" "$BUILD_DIR/corpus" \
     "$BUILD_DIR/quarantine" "$BUILD_DIR/corpus" "$BUILD_DIR/control.sock" \
     > "$BUILD_DIR/out" 2>&1
 RC=$?
@@ -215,6 +215,18 @@ if [ "$RC" -lt 126 ] &&
 else
     fail "avd with broken rule files: exit status $RC"
     tail -n 5 "$BUILD_DIR/out"
+fi
+
+# stdout is a file here, as it is a socket under systemd. Its lines have to
+# come out when they are written, not when avd exits: the scan workers take
+# the same setting over, and what a killed one still held back would be lost.
+# Compared with a line on stderr, which is never held back.
+SOCK_LINE=$(grep -nm1 '^avd: control socket: ' "$BUILD_DIR/out" | cut -d: -f1)
+ERR_LINE=$(grep -nFm1 'total compile error(s)' "$BUILD_DIR/out" | cut -d: -f1)
+if [ -n "$SOCK_LINE" ] && [ -n "$ERR_LINE" ] && [ "$SOCK_LINE" -lt "$ERR_LINE" ]; then
+    pass "avd's log lines are written out one by one"
+else
+    fail "avd holds its log lines back (line '$SOCK_LINE', expected before '$ERR_LINE')"
 fi
 
 echo

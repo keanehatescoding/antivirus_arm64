@@ -16,11 +16,13 @@
 #      headers is convicted by the shipped rules, i.e. the worker's logging
 #      and the whole YARA path work under the filter. Hardening with
 #      AVD_SCAN_PROCS=0 is refused at startup, and with no worker alive a
-#      hardened daemon reports no verdict instead of scanning in-process
+#      hardened daemon reports no verdict instead of scanning in-process.
+#      Files on a FUSE mount that only root may use are scanned in full
 #   4. the daemon's own capabilities (daemon_caps.h), on real threads
 #   5. the daemon's own system call filter: tests/test_daemon_filter.sh
 #   6. the unprivileged process that parses rules and corpora:
 #      tests/test_rule_loader.sh. Layers 2 and 3 load theirs through it too
+#   7. the shipped unit's limits against what avd needs: tests/test_avd_unit.sh
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -392,6 +394,38 @@ static int is_gatestall(int argc, char **argv) {
   return argc > 10 && !strcmp(argv[10], "gatestall");
 }
 
+/* argv[11] is the mount point of the private FUSE file system: this process
+ * may use it, a worker's user may not even fstat() a file on it. */
+static int fuse_main(char **argv) {
+  struct scan_result r;
+  char path[PATH_MAX];
+  int bad = 0;
+
+  avd_scan_procs_harden = 1;
+  if (rules_load_isolated(argv[1], argv[2], argv[3]) != 0)
+    return 2;
+  bad += check("fuse: scanproc_init() succeeds with hardening on",
+               scanproc_init(1) == 0);
+  if (bad || !scanprocs)
+    return 1;
+  snprintf(path, sizeof(path), "%s/bad", argv[11]);
+  scan(path, &r);
+  bad += check("fuse: a bad file on a root-only mount is convicted",
+               r.verdict == AV_VERDICT_MALICIOUS && !r.unavailable);
+  snprintf(path, sizeof(path), "%s/ok", argv[11]);
+  scan(path, &r);
+  bad += check("fuse: a clean file on a root-only mount gets a full scan",
+               r.verdict == AV_VERDICT_CLEAN && !r.incomplete &&
+                   !r.unavailable);
+  snprintf(path, sizeof(path), "%s/moving", argv[11]);
+  scan(path, &r);
+  bad += check("fuse: a file there that changes during the scan is incomplete",
+               r.verdict == AV_VERDICT_CLEAN && r.incomplete &&
+                   !r.unavailable);
+  scanproc_shutdown();
+  return bad != 0;
+}
+
 /* A supervisor that is alive but never answers (stopped here) must not
  * leave a hardened daemon without workers for good: with none left it is
  * killed and handled as lost. `gate`: under a fail-closed exec gate that
@@ -551,6 +585,8 @@ int main(int argc, char **argv) {
     return gate_main(argv);
   if (is_stall(argc, argv) || is_gatestall(argc, argv))
     return stall_main(argv, is_gatestall(argc, argv));
+  if (argc > 11 && !strcmp(argv[10], "fuse"))
+    return fuse_main(argv);
   avd_scan_procs_harden = 1;
   if (rules_load_isolated(argv[1], argv[2], argv[3]) != 0)
     return 2;
@@ -801,6 +837,170 @@ int main(int argc, char **argv) {
 }
 EOF
 
+# A FUSE file system private to the user that mounted it (no allow_other), as
+# an AppImage started by root has. Serves /bad, /ok and /moving, whose mtime
+# changes with every read. Runs the given command, then unmounts.
+cat > "$BUILD_DIR/fusefs.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fuse.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char *const names[] = {"bad", "ok", "moving"};
+static int src[3];
+static uint64_t moved;
+
+static void attr_of(uint64_t ino, struct fuse_attr *a) {
+  struct stat st;
+
+  memset(a, 0, sizeof(*a));
+  a->ino = ino;
+  a->nlink = 1;
+  a->blksize = 4096;
+  if (ino == FUSE_ROOT_ID) {
+    a->mode = S_IFDIR | 0755;
+    return;
+  }
+  if (fstat(src[ino - 2], &st) != 0)
+    exit(3);
+  a->mode = S_IFREG | 0755;
+  a->size = (uint64_t)st.st_size;
+  a->mtime = a->ctime = 1000 + (ino == 4 ? moved : 0);
+}
+
+static void reply(int fd, uint64_t unique, int err, const void *d, size_t n) {
+  struct fuse_out_header h = {.len = (uint32_t)(sizeof(h) + n),
+                              .error = -err,
+                              .unique = unique};
+  struct iovec v[2] = {{&h, sizeof(h)}, {(void *)d, n}};
+
+  if (writev(fd, v, n ? 2 : 1) < 0 && errno != ENOENT)
+    perror("fusefs: reply");
+}
+
+static void serve(int fd) {
+  static char buf[1 << 20], data[1 << 20];
+  ssize_t n;
+
+  for (;;) {
+    struct fuse_in_header *h = (void *)buf;
+    void *arg = buf + sizeof(*h);
+
+    n = read(fd, buf, sizeof(buf));
+    if (n < 0 && (errno == EINTR || errno == ENOENT || errno == EAGAIN))
+      continue;
+    if (n < (ssize_t)sizeof(*h))
+      _exit(0); /* unmounted */
+    switch (h->opcode) {
+    case FUSE_INIT: {
+      struct fuse_init_out o = {.major = FUSE_KERNEL_VERSION,
+                                .minor = 31,
+                                .max_readahead = 65536,
+                                .max_background = 8,
+                                .congestion_threshold = 6,
+                                .max_write = 65536,
+                                .time_gran = 1};
+      reply(fd, h->unique, 0, &o, sizeof(o));
+      break;
+    }
+    case FUSE_LOOKUP: {
+      struct fuse_entry_out o = {0};
+
+      for (int i = 0; i < 3; i++)
+        if (!strcmp(arg, names[i]))
+          o.nodeid = (uint64_t)i + 2;
+      if (o.nodeid)
+        attr_of(o.nodeid, &o.attr);
+      reply(fd, h->unique, o.nodeid ? 0 : ENOENT, &o,
+            o.nodeid ? sizeof(o) : 0);
+      break;
+    }
+    case FUSE_GETATTR: {
+      struct fuse_attr_out o = {0};
+
+      attr_of(h->nodeid, &o.attr);
+      reply(fd, h->unique, 0, &o, sizeof(o));
+      break;
+    }
+    case FUSE_OPEN: {
+      struct fuse_open_out o = {0};
+
+      reply(fd, h->unique, 0, &o, sizeof(o));
+      break;
+    }
+    case FUSE_READ: {
+      struct fuse_read_in *r = arg;
+      ssize_t got = pread(src[h->nodeid - 2], data,
+                          r->size < sizeof(data) ? r->size : sizeof(data),
+                          (off_t)r->offset);
+
+      moved++;
+      reply(fd, h->unique, got < 0 ? EIO : 0, data, got < 0 ? 0 : (size_t)got);
+      break;
+    }
+    case FUSE_RELEASE:
+    case FUSE_FLUSH:
+      reply(fd, h->unique, 0, NULL, 0);
+      break;
+    case FUSE_FORGET:
+    case FUSE_BATCH_FORGET:
+    case FUSE_INTERRUPT:
+      break; /* no reply */
+    default:
+      reply(fd, h->unique, ENOSYS, NULL, 0);
+    }
+  }
+}
+
+/* fusefs <mount point> <bad> <ok> <command...> */
+int main(int argc, char **argv) {
+  char opts[96];
+  int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC), status = 0;
+  pid_t server, cmd;
+
+  if (argc < 5 || fd < 0)
+    return 77;
+  src[0] = open(argv[2], O_RDONLY | O_CLOEXEC);
+  src[1] = open(argv[3], O_RDONLY | O_CLOEXEC);
+  src[2] = open(argv[3], O_RDONLY | O_CLOEXEC);
+  if (src[0] < 0 || src[1] < 0 || src[2] < 0)
+    return 2;
+  snprintf(opts, sizeof(opts), "fd=%d,rootmode=40000,user_id=%u,group_id=%u",
+           fd, (unsigned)getuid(), (unsigned)getgid());
+  if (mount("fusefs", argv[1], "fuse", MS_NOSUID | MS_NODEV, opts) != 0) {
+    perror("fusefs: mount");
+    return 77;
+  }
+  server = fork();
+  if (server == 0)
+    serve(fd);
+  cmd = fork();
+  if (cmd == 0) {
+    execv(argv[4], argv + 4);
+    _exit(127);
+  }
+  if (server < 0 || cmd < 0)
+    status = 2 << 8;
+  else
+    waitpid(cmd, &status, 0);
+  umount2(argv[1], MNT_DETACH);
+  if (server > 0) {
+    kill(server, SIGKILL);
+    waitpid(server, NULL, 0);
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+EOF
+
 echo "== hardened workers inside avd =="
 : > "$BUILD_DIR/corpus_empty"
 printf 'hello world\n' > "$BUILD_DIR/text.txt"
@@ -832,6 +1032,12 @@ if ! cc -Wall -Wextra -O1 -I"$AVD_DIR" $("$PKG_CONFIG" --cflags libnl-genl-3.0 y
     fail "could not build the worker harness"
     WORKERS_BUILT=0
 fi
+if ! cc -Wall -Wextra -O1 "$BUILD_DIR/fusefs.c" -o "$BUILD_DIR/fusefs" \
+        2>"$BUILD_DIR/cc3.log"; then
+    grep -E "error" "$BUILD_DIR/cc3.log" | head -5
+    fail "could not build the FUSE test file system"
+    WORKERS_BUILT=0
+fi
 
 if [ "$WORKERS_BUILT" -eq 1 ]; then
     # These two mostly wait (about a minute), so run them beside the rest.
@@ -859,6 +1065,14 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
         "$BUILD_DIR/empty.bin" "$BUILD_DIR/clean_elf.bin" "$BUILD_DIR/big.bin" \
         "$BUILD_DIR/nosec_elf.bin" gate >"$BUILD_DIR/gate.out" 2>"$BUILD_DIR/gate.err"
     GATE_RC=$?
+    # In a mount namespace of its own, so the mount shows up nowhere else.
+    mkdir "$BUILD_DIR/fusemnt"
+    unshare -m "$BUILD_DIR/fusefs" "$BUILD_DIR/fusemnt" \
+        "$BUILD_DIR/nosec_elf.bin" "$BUILD_DIR/clean_elf.bin" \
+        "$BUILD_DIR/workers" "$REPO_ROOT/rules" "$BUILD_DIR/corpus_empty" \
+        "$BUILD_DIR/corpus_empty" - - - - - - fuse "$BUILD_DIR/fusemnt" \
+        >"$BUILD_DIR/fuse.out" 2>"$BUILD_DIR/fuse.err"
+    FUSE_RC=$?
     while IFS= read -r line; do
         case "$line" in
             PASS:*) pass "${line#PASS: }" ;;
@@ -877,6 +1091,18 @@ if [ "$WORKERS_BUILT" -eq 1 ]; then
             FAIL:*) fail "${line#FAIL: }" ;;
         esac
     done <"$BUILD_DIR/gate.out"
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) pass "${line#PASS: }" ;;
+            FAIL:*) fail "${line#FAIL: }" ;;
+        esac
+    done <"$BUILD_DIR/fuse.out"
+    if [ "$FUSE_RC" -eq 77 ] && [ "${AV_HARDEN_REQUIRED:-0}" != "1" ]; then
+        echo "  SKIP: no FUSE here, files on private mounts not checked"
+    elif [ "$FUSE_RC" -ne 0 ]; then
+        fail "FUSE worker harness exited with status $FUSE_RC"
+        tail -8 "$BUILD_DIR/fuse.err"
+    fi
     for mode in stall gatestall; do
         STALL_RC=0
         wait "${STALL_PIDS[0]}" || STALL_RC=$?
@@ -1243,6 +1469,10 @@ fi
 # ---------------------------------------------------------------- layer 6
 # The process that parses the rules and corpora (rules_load_isolated()).
 "$REPO_ROOT/tests/test_rule_loader.sh" || fail "test_rule_loader.sh failed"
+
+# ---------------------------------------------------------------- layer 7
+# packaging/avd.service: its capabilities and system calls fit the above.
+"$REPO_ROOT/tests/test_avd_unit.sh" || fail "test_avd_unit.sh failed"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

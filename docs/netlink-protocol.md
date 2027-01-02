@@ -309,14 +309,9 @@ sends `2`.
   **stdout**, every failure above is an `fprintf()` to **stderr**. Under
   the systemd unit both land in the journal (`journalctl -u avd`); run
   in a foreground terminal, the success line is on stdout.
-  **Buffering caveat:** `avd` never calls `setvbuf()`/`setlinebuf()`, so
-  whenever stdout isn't a tty — piped, redirected to a file, or the
-  journal — glibc block-buffers it while stderr stays unbuffered. The
-  practical effect is that a `QUARANTINED` line can lag the failure
-  lines around it by up to a buffer's worth of output, and is lost
-  entirely if `avd` is `SIGKILL`ed before the buffer flushes. Absence of
-  the line in a journal snapshot is therefore not proof that quarantine
-  failed; a failure line is proof that it did.
+  `avd` writes stdout out line by line, also when it isn't a tty, so the
+  two streams keep their order and a line is not lost if `avd` is
+  `SIGKILL`ed after it.
 - **Kernel netlink API surface is version-sensitive**, same caveat as
   the syscall-wrapper kprobe hooking — `genl_family` struct layout has
   changed across kernel versions (notably where `.policy` lives). This
