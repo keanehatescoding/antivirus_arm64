@@ -84,6 +84,8 @@ static const long df_allow_nr[] = {
     __NR_readlinkat, __NR_lgetxattr, __NR_fstatfs, __NR_mkdirat, __NR_fchmod,
     __NR_fchmodat, __NR_fchmodat2, __NR_fchown, __NR_linkat, __NR_renameat2,
     __NR_unlinkat, __NR_fsync, __NR_fdatasync, __NR_memfd_create,
+    /* a restored copy must not keep an ACL inherited from its directory */
+    __NR_fremovexattr,
 #ifdef __NR_fstat
     __NR_fstat,
 #endif

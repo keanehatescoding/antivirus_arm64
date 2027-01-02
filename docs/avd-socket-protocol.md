@@ -132,7 +132,9 @@ partial file and restore again. Copying has to finish within the same 25 s, or
 the reply is `ERR copying the file back to its original filesystem took too long
 - it is still quarantined`. `ERR file was copied back to its original path, but
 is also still quarantined ...` means that the file is back and only the entry is
-left to delete.
+left to delete. If the reply adds that setting its mode or owner failed, set that
+by hand first, as below: deleting the entry deletes the record of it. The copy
+does not get the directory's default ACL.
 
 If the reply is `ERR file was moved back to its original path, but setting its
 mode failed ...`, set the mode by hand to the one in avd's log. Do not take it

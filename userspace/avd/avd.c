@@ -7459,6 +7459,14 @@ static int restore_by_copy(int qfd, int pfd, const char *base,
     goto fail;
   }
 
+  /* The copy inherits the directory's default ACL, whose entries would count
+   * once the mode is set. The original path's own ACL is not recorded, so the
+   * file gets none. */
+  if (fremovexattr(cfd, "system.posix_acl_access") != 0 && errno != ENODATA &&
+      errno != EOPNOTSUPP) {
+    rc = errno;
+    goto fail;
+  }
   restore_owner_and_mode(cfd, meta, out);
   /* On disk before the quarantined file goes. */
   while ((rc = fsync(cfd)) != 0 && errno == EINTR)
@@ -7704,6 +7712,15 @@ static const char *quarantine_restore(const char *id) {
     }
     log_restore_outcome(qfd, &meta, esc_dest, &outcome);
     close(qfd);
+    if (rc != 0 && left_behind)
+      return outcome.chmod_errno
+                 ? "file was copied back to its original path, but is also "
+                   "still quarantined, and setting its mode failed - set the "
+                   "mode given in avd's log, then delete the quarantine entry"
+                 : "file was copied back to its original path, but is also "
+                   "still quarantined, and setting its owner failed - set the "
+                   "owner given in avd's log, then delete the quarantine "
+                   "entry";
     if (rc != 0)
       /* The sidecar stays: it is the record of the intended owner for
        * whoever finishes this by hand. */

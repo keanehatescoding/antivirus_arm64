@@ -122,7 +122,7 @@ static const long plain[] = {
     /* quarantine, restore, history */
     __NR_mkdirat, __NR_linkat, __NR_unlinkat, __NR_renameat, __NR_renameat2,
     __NR_fchmod, __NR_fchmodat, 452 /* fchmodat2 */, __NR_fchown, __NR_fsync,
-    __NR_fdatasync,
+    __NR_fdatasync, __NR_fremovexattr,
     /* netlink, control socket, workers */
     __NR_accept, __NR_accept4, __NR_recvfrom, __NR_recvmsg, __NR_sendmsg,
     __NR_getsockopt, __NR_setsockopt, __NR_shutdown, __NR_ppoll,
@@ -316,6 +316,7 @@ cat > "$BUILD_DIR/kern.c" <<'EOF'
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 
 static const char *dir; /* scratch directory */
 static struct sockaddr_un addr;
@@ -481,6 +482,8 @@ static int files(void) {
   fd = open(p, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
   NEED(fd >= 0 && write(fd, "abc", 3) == 3 && fsync(fd) == 0);
   NEED(pread(fd, buf, 3, 0) == 3 && !strcmp(buf, "abc"));
+  NEED(fremovexattr(fd, "system.posix_acl_access") == 0 || errno == ENODATA ||
+       errno == EOPNOTSUPP);
   NEED(fchmod(fd, 0640) == 0 && fchown(fd, -1, -1) == 0);
   NEED(mkdir(q, 0700) == 0 && rename(p, r) == 0);
   NEED(fchmodat(AT_FDCWD, r, 0600, 0) == 0 && stat(r, &st) == 0 && lstat(r, &st) == 0);

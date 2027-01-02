@@ -38,7 +38,7 @@
 # If the original directory is on another filesystem than the quarantine, the
 # file is copied back instead, under the same rules: nothing is overwritten,
 # the quarantined file goes only once the copy is complete, and a restore that
-# fails leaves no copy.
+# fails leaves no copy. Nor does the copy keep an ACL from its new directory.
 #
 # A DELETE during a RESTORE of the same entry must be refused: it would take
 # the half-restored entry for a leftover sidecar and erase the only record of
@@ -120,6 +120,7 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/vfs.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -317,6 +318,28 @@ static int spy_fsync(int fd) {
   }
   return fsync(fd);
 }
+static int removexattr_errno;
+static int spy_fremovexattr(int fd, const char *name) {
+  if (removexattr_errno) {
+    errno = removexattr_errno;
+    return -1;
+  }
+  return fremovexattr(fd, name);
+}
+/* Gives `path` a default ACL that lets user 65534 read new files. */
+static bool set_default_acl(const char *path) {
+  struct {
+    unsigned short tag, perm;
+    unsigned int id;
+  } e[] = {{0x01, 7, -1U}, {0x02, 4, 65534}, {0x04, 5, -1U}, {0x10, 7, -1U},
+           {0x20, 0, -1U}};
+  unsigned char buf[4 + sizeof(e)];
+  unsigned int version = 2;
+
+  memcpy(buf, &version, 4);
+  memcpy(buf + 4, e, sizeof(e));
+  return setxattr(path, "system.posix_acl_default", buf, sizeof(buf), 0) == 0;
+}
 static int spy_fstatat(int dfd, const char *path, struct stat *st, int flags) {
   held_lookups += any_held();
   return fstatat(dfd, path, st, flags);
@@ -395,6 +418,7 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #define write spy_write
 #define fsync spy_fsync
 #define fstatat spy_fstatat
+#define fremovexattr spy_fremovexattr
 #define sha256_fd spy_sha256_fd
 #include "func.inc"
 #undef open
@@ -403,6 +427,7 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #undef write
 #undef fsync
 #undef fstatat
+#undef fremovexattr
 #undef sha256_fd
 #undef fstat
 #undef fstatfs
@@ -784,7 +809,8 @@ int main(int argc, char **argv) {
    * without O_TMPFILE there, then a real one if there is one to use. */
   {
     enum { OK, OWNER, TAKEN, FULL, NOSYNC, NODIRSYNC, CANTDIRSYNC, LATE,
-           CHANGED, STUCK, REMOVED, REPLACED, N };
+           CHANGED, STUCK, STUCKOWNER, STUCKMODE, REMOVED, REPLACED,
+           INHERIT, KEEPSACL, NOACLS, N };
     static const struct {
       const char *reply, *what;
       mode_t mode; /* of the file put back, 0 if there must be none */
@@ -805,10 +831,21 @@ int main(int argc, char **argv) {
                      true},
         [STUCK] = {"also still quarantined", "entry cannot be removed: 4755",
                    04755, true, true},
+        [STUCKOWNER] = {"still quarantined, and setting its owner failed",
+                        "  and chown fails: 0755, says both", 0755, true,
+                        true},
+        [STUCKMODE] = {"still quarantined, and setting its mode failed",
+                       "  and chmod fails: 0600, says both", 0600, true,
+                       true},
         [REMOVED] = {"still quarantined", "copy removed: refused", 0, true,
                      true},
         [REPLACED] = {"still quarantined", "copy replaced: refused", 0, true,
                       true},
+        [INHERIT] = {"OK", "directory has a default ACL: copy has none", 04755,
+                     false, false},
+        [KEEPSACL] = {"still quarantined", "ACL cannot be removed: refused", 0,
+                      true, true},
+        [NOACLS] = {"OK", "filesystem has no ACLs: 4755", 04755, false, false},
     };
     static char data[200000], back[sizeof(data) + 1];
     char entry[PATH_MAX], hex[65];
@@ -850,7 +887,14 @@ int main(int argc, char **argv) {
         cur_meta.original_mode = 04755;
         rename_errno = kind == 2 ? 0 : EXDEV;
         no_tmpfile = kind == 1;
-        fchown_errno = i == OWNER ? EPERM : 0;
+        fchown_errno = i == OWNER || i == STUCKOWNER ? EPERM : 0;
+        fchmod_errno = i == STUCKMODE ? EIO : 0;
+        removexattr_errno = i == KEEPSACL ? EIO : i == NOACLS ? EOPNOTSUPP : 0;
+        if (i == INHERIT && !set_default_acl(dir)) {
+          printf("  SKIP: %s: %s: no default ACL on %s (%s)\n", kinds[kind],
+                 c[i].what, dir, strerror(errno));
+          continue;
+        }
         /* Without O_TMPFILE the path is taken as the copy is created. */
         occupy_link = i == TAKEN ? cur_meta.original_path : NULL;
         occupy = NULL;
@@ -860,7 +904,8 @@ int main(int argc, char **argv) {
         fsync_errno = i == CANTDIRSYNC ? EINVAL : EIO;
         slow_copy = i == LATE;
         touch_in_copy = i == CHANGED ? entry : NULL;
-        undeletable = i == STUCK ? entry : NULL;
+        undeletable = i == STUCK || i == STUCKOWNER || i == STUCKMODE ? entry
+                                                                      : NULL;
         lose_copy = i == REMOVED || i == REPLACED ? cur_meta.original_path
                                                   : NULL;
         replace_copy = i == REPLACED;
@@ -871,6 +916,7 @@ int main(int argc, char **argv) {
           take_at_create = cur_meta.original_path;
         cmd_quarantine_restore(-1, "e");
         rename_errno = fchown_errno = write_errno = fsync_fail_at = 0;
+        fchmod_errno = removexattr_errno = 0;
         no_tmpfile = slow_copy = false;
         occupy_link = touch_in_copy = undeletable = take_at_create = NULL;
         lose_copy = NULL;
@@ -895,6 +941,10 @@ int main(int argc, char **argv) {
              meta_unlinked == !c[i].sidecar &&
              (!c[i].entry || (st2.st_mode & 07777) == 0400);
         ok = ok && (unnamed ? named_copies == 0 : linkat_calls == 0);
+        if (i == INHERIT)
+          ok = ok && removexattr(dir, "system.posix_acl_default") == 0 &&
+               getxattr(cur_meta.original_path, "system.posix_acl_access",
+                        NULL, 0) < 0 && errno == ENODATA;
         snprintf(what, sizeof(what), "%s: %s", kinds[kind], c[i].what);
         check(ok && !quarantine_holds && !quarantine_claims, what);
       }
