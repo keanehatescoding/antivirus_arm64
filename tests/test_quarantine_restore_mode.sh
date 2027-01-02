@@ -35,6 +35,11 @@
 # And a restore looks up no path while it holds the inode: an unresponsive
 # mount would block scans of that file.
 #
+# If the original directory is on another filesystem than the quarantine, the
+# file is copied back instead, under the same rules: nothing is overwritten,
+# the quarantined file goes only once the copy is complete, and a restore that
+# fails leaves no copy.
+#
 # A DELETE during a RESTORE of the same entry must be refused: it would take
 # the half-restored entry for a leftover sidecar and erase the only record of
 # the file's owner and mode.
@@ -49,7 +54,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD="$REPO_ROOT/userspace/avd/avd.c"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_qrestore.XXXXXX")" || exit 1
 # shellcheck disable=SC2317,SC2329
-cleanup() { rm -rf "$BUILD_DIR"; }
+cleanup() { rm -rf "$BUILD_DIR" ${OTHER_DIR:+"$OTHER_DIR"}; }
 trap cleanup EXIT
 
 : > "$BUILD_DIR/func.inc"
@@ -70,6 +75,9 @@ for sym in 'struct quarantine_hold {' \
            'static void quarantine_claimed(' \
            'static bool lease_sees_mappings(' \
            'static bool restore_setid_ok(' \
+           'static bool restore_out_of_time(' \
+           'static int restore_copy_data(' \
+           'static int restore_by_copy(' \
            'static const char *quarantine_restore(' \
            'static const char *quarantine_delete(' \
            'static void cmd_quarantine_restore(' \
@@ -133,9 +141,14 @@ static char reply[256];
 static bool quarantine_id_valid(const char *id) { return id[0] != '\0'; }
 static int read_quarantine_meta(const char *, struct quarantine_meta *);
 static bool meta_unlinked;
+static const char *undeletable;
 static int spy_unlink(const char *path) {
   size_t n = strlen(path);
 
+  if (undeletable && strcmp(path, undeletable) == 0) {
+    errno = EPERM;
+    return -1;
+  }
   if (n <= 5 || strcmp(path + n - 5, ".meta") != 0)
     return unlink(path);
   meta_unlinked = true;
@@ -232,6 +245,68 @@ static int spy_open(const char *path, int flags, ...) {
   held_lookups += any_held();
   return open(path, flags);
 }
+/* A directory on a filesystem without O_TMPFILE. */
+static bool no_tmpfile;
+static const char *take_at_create; /* somebody creates this just before */
+static int named_copies; /* files created under their final name */
+static int spy_openat(int dfd, const char *path, int flags, ...) {
+  held_lookups += any_held();
+  if (no_tmpfile && (flags & O_TMPFILE) == O_TMPFILE) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  named_copies += (flags & O_CREAT) != 0;
+  if (take_at_create && (flags & O_CREAT))
+    close(open(take_at_create, O_WRONLY | O_CREAT | O_EXCL, 0600));
+  return openat(dfd, path, flags, 0600);
+}
+/* AT_EMPTY_PATH needs a capability; this makes the same hard link. Somebody
+ * may create `occupy_link` just before. */
+static const char *occupy_link;
+static mode_t mode_at_link;
+static int linkat_calls;
+static int spy_linkat(int fd, const char *from, int dfd, const char *to,
+                      int flags) {
+  char p[64];
+  struct stat st;
+
+  (void)from, (void)flags;
+  held_lookups += any_held();
+  linkat_calls++;
+  mode_at_link = fstat(fd, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
+  if (occupy_link)
+    close(open(occupy_link, O_WRONLY | O_CREAT | O_EXCL, 0600));
+  snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+  return linkat(AT_FDCWD, p, dfd, to, AT_SYMLINK_FOLLOW);
+}
+/* Fails a write, or changes the quarantined file or lets time run out while
+ * it is being copied. */
+static int write_errno;
+static const char *touch_in_copy;
+static bool slow_copy;
+static ssize_t spy_write(int fd, const void *buf, size_t n) {
+  if (touch_in_copy) {
+    usleep(20000);
+    if (chmod(touch_in_copy, 0400) != 0)
+      exit(2);
+  }
+  if (slow_copy)
+    restore_max_secs = 0;
+  if (write_errno) {
+    errno = write_errno;
+    return -1;
+  }
+  return write(fd, buf, n > 1000 ? 1000 : n); /* short writes */
+}
+/* Fails the first fsync() (the copy's), or the second (the directory's). */
+static int fsync_fail_at, fsync_errno, fsyncs;
+static int spy_fsync(int fd) {
+  if (++fsyncs == fsync_fail_at) {
+    errno = fsync_errno;
+    return -1;
+  }
+  return fsync(fd);
+}
 static int spy_fstatat(int dfd, const char *path, struct stat *st, int flags) {
   held_lookups += any_held();
   return fstatat(dfd, path, st, flags);
@@ -305,10 +380,18 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #define renameat2 spy_renameat2
 #define fchmod spy_fchmod
 #define open spy_open
+#define openat spy_openat
+#define linkat spy_linkat
+#define write spy_write
+#define fsync spy_fsync
 #define fstatat spy_fstatat
 #define sha256_fd spy_sha256_fd
 #include "func.inc"
 #undef open
+#undef openat
+#undef linkat
+#undef write
+#undef fsync
 #undef fstatat
 #undef sha256_fd
 #undef fstat
@@ -498,7 +581,7 @@ int main(int argc, char **argv) {
     cur_meta.original_gid = mygid;
     strcpy(cur_meta.sha256_hex, EMPTY_SHA256);
     quarantine_dir = dir;
-    rename_errno = fail == 1 ? EXDEV : 0;
+    rename_errno = fail == 1 ? EIO : 0;
     fchmod_errno = fail == 2 ? EIO : 0;
     fchown_errno = fail == 3 ? EPERM : 0;
     meta_unlinked = locked_at_rename = locked_at_chmod = false;
@@ -685,6 +768,117 @@ int main(int argc, char **argv) {
           "restore looks up no path and hashes nothing with the inode held");
     check(!unheld_chowns, "  and changes no owner without holding it");
     check(!late_held_fstats, "  and lets go once the mode is set");
+  }
+
+  /* The original directory is on another filesystem: made up first, with and
+   * without O_TMPFILE there, then a real one if there is one to use. */
+  {
+    enum { OK, OWNER, TAKEN, FULL, NOSYNC, NODIRSYNC, CANTDIRSYNC, LATE,
+           CHANGED, STUCK, N };
+    static const struct {
+      const char *reply, *what;
+      mode_t mode; /* of the file put back, 0 if there must be none */
+      bool entry, sidecar; /* still there afterwards */
+    } c[N] = {
+        [OK] = {"OK", "copied back, 4755", 04755, false, false},
+        [OWNER] = {"its owner failed", "chown fails: 0755", 0755, false, true},
+        [TAKEN] = {"is occupied", "path just taken: refused", 0, true, true},
+        [FULL] = {"still quarantined", "disk full: refused", 0, true, true},
+        [NOSYNC] = {"still quarantined", "copy not on disk: refused", 0, true,
+                    true},
+        [NODIRSYNC] = {"still quarantined", "its name not on disk: refused", 0,
+                       true, true},
+        [CANTDIRSYNC] = {"OK", "directories cannot be synced: 4755", 04755,
+                         false, false},
+        [LATE] = {"took too long", "out of time: refused", 0, true, true},
+        [CHANGED] = {"changed while", "changed meanwhile: refused", 0, true,
+                     true},
+        [STUCK] = {"also still quarantined", "entry cannot be removed: 4755",
+                   04755, true, true},
+    };
+    static char data[200000], back[sizeof(data) + 1];
+    char entry[PATH_MAX], hex[65];
+    struct stat st, st2;
+    const char *other = argc > 2 ? argv[2] : NULL;
+
+    for (size_t i = 0; i < sizeof(data); i++)
+      data[i] = (char)(i * 31 + i / 997);
+    snprintf(entry, sizeof(entry), "%s/e.quarantined", dir);
+    held_lookups = hashed_held = 0;
+    for (int kind = 0; kind < (other ? 3 : 2); kind++) {
+      static const char *const kinds[] = {"other filesystem", "no O_TMPFILE",
+                                          "real other filesystem"};
+
+      if (kind == 2)
+        snprintf(cur_meta.original_path, sizeof(cur_meta.original_path),
+                 "%s/orig", other);
+      for (int i = 0; i < (kind == 2 ? 1 : N); i++) {
+        bool ok, there;
+
+        if ((unlink(cur_meta.original_path) != 0 && errno != ENOENT) ||
+            (unlink(entry) != 0 && errno != ENOENT))
+          return 2;
+        fd = fresh(dir, "e.quarantined");
+        if (write(fd, data, sizeof(data)) != sizeof(data) ||
+            fchmod(fd, 0400) != 0 || sha256_fd(fd, hex, MAX_FUZZY_TLSH_FILE_SIZE) != 0)
+          return 2;
+        close(fd);
+        strcpy(cur_meta.sha256_hex, hex);
+        cur_meta.original_mode = 04755;
+        rename_errno = kind == 2 ? 0 : EXDEV;
+        no_tmpfile = kind == 1;
+        fchown_errno = i == OWNER ? EPERM : 0;
+        /* Without O_TMPFILE the path is taken as the copy is created. */
+        occupy_link = i == TAKEN ? cur_meta.original_path : NULL;
+        occupy = NULL;
+        write_errno = i == FULL ? ENOSPC : 0;
+        fsync_fail_at = i == NOSYNC ? 1
+                        : i == NODIRSYNC || i == CANTDIRSYNC ? 2 : 0;
+        fsync_errno = i == CANTDIRSYNC ? EINVAL : EIO;
+        slow_copy = i == LATE;
+        touch_in_copy = i == CHANGED ? entry : NULL;
+        undeletable = i == STUCK ? entry : NULL;
+        linkat_calls = named_copies = fsyncs = 0;
+        mode_at_link = 0;
+        meta_unlinked = false;
+        if (i == TAKEN && kind == 1)
+          take_at_create = cur_meta.original_path;
+        cmd_quarantine_restore(-1, "e");
+        rename_errno = fchown_errno = write_errno = fsync_fail_at = 0;
+        no_tmpfile = slow_copy = false;
+        occupy_link = touch_in_copy = undeletable = take_at_create = NULL;
+        restore_max_secs = 600;
+
+        there = lstat(cur_meta.original_path, &st) == 0;
+        ok = strstr(reply, c[i].reply) != NULL;
+        if (i == TAKEN)
+          ok = ok && there && st.st_size == 0; /* theirs, left alone */
+        else
+          ok = ok && there == (c[i].mode != 0);
+        if (c[i].mode) {
+          fd = open(cur_meta.original_path, O_RDONLY);
+          ok = ok && (st.st_mode & 07777) == c[i].mode && fd >= 0 &&
+               read(fd, back, sizeof(back)) == sizeof(data) &&
+               memcmp(back, data, sizeof(data)) == 0;
+          if (fd >= 0)
+            close(fd);
+          ok = ok && (kind == 1 || mode_at_link == c[i].mode);
+        }
+        ok = ok && (lstat(entry, &st2) == 0) == c[i].entry &&
+             meta_unlinked == !c[i].sidecar &&
+             (!c[i].entry || (st2.st_mode & 07777) == 0400);
+        ok = ok && (kind == 1 ? linkat_calls == 0 : named_copies == 0);
+        snprintf(what, sizeof(what), "%s: %s", kinds[kind], c[i].what);
+        check(ok && !quarantine_holds && !quarantine_claims, what);
+      }
+    }
+    check(!held_lookups && !hashed_held,
+          "  and none of it with the inode held");
+    unlink(cur_meta.original_path);
+    unlink(entry);
+    snprintf(cur_meta.original_path, sizeof(cur_meta.original_path), "%s/orig",
+             dir);
+    strcpy(cur_meta.sha256_hex, EMPTY_SHA256);
   }
 
   /* The scan side: quarantines with the inode held, or with every inode
@@ -875,7 +1069,16 @@ if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$BUILD_DIR" \
     exit 1
 fi
 mkdir -p "$BUILD_DIR/q"
-"$BUILD_DIR/harness" "$BUILD_DIR/q" 2> "$BUILD_DIR/harness.err" || {
+# A directory on another filesystem, if this machine has one to write to.
+OTHER_FS=()
+if [ -w /dev/shm ] && OTHER_DIR="$(mktemp -d /dev/shm/av_test_qrestore.XXXXXX)"; then
+    if [ "$(stat -c %d "$OTHER_DIR")" != "$(stat -c %d "$BUILD_DIR/q")" ]; then
+        OTHER_FS=("$OTHER_DIR")
+    fi
+fi
+[ "${#OTHER_FS[@]}" -eq 1 ] ||
+    echo "  SKIP: real other filesystem (/dev/shm is the same one or not writable)"
+"$BUILD_DIR/harness" "$BUILD_DIR/q" "${OTHER_FS[@]}" 2> "$BUILD_DIR/harness.err" || {
     cat "$BUILD_DIR/harness.err"
     exit 1
 }

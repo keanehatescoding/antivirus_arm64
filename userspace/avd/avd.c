@@ -7354,6 +7354,156 @@ static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
   return !why;
 }
 
+/* Whether a restore begun at `start` may no longer start moving the file. */
+static bool restore_out_of_time(const struct timespec *start) {
+  struct timespec now;
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (now.tv_sec - start->tv_sec) * 1000000000LL +
+             (now.tv_nsec - start->tv_nsec) >=
+         QUARANTINE_RESTORE_MAX_SECS * 1000000000LL;
+}
+
+/* Copies the whole of `in` to `out`. Returns 0, or an errno: ETIMEDOUT if
+ * the restore ran out of time first. */
+static int restore_copy_data(int in, int out, const struct timespec *start) {
+  char buf[65536];
+  off_t pos = 0;
+
+  for (;;) {
+    ssize_t n, w;
+
+    if (restore_out_of_time(start))
+      return ETIMEDOUT;
+    n = pread(in, buf, sizeof(buf), pos);
+    if (n == 0)
+      return 0;
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return errno;
+    }
+    pos += n;
+    for (ssize_t off = 0; off < n; off += w) {
+      w = write(out, buf + off, (size_t)(n - off));
+      if (w < 0 && errno == EINTR)
+        w = 0;
+      else if (w <= 0)
+        return w < 0 ? errno : EIO;
+    }
+  }
+}
+
+/* Restores a file whose original directory `pfd` is on another filesystem (or
+ * another mount of the same one), where rename() fails with EXDEV, by copying
+ * it there. Returns the open copy, in place under the name `base` and with its
+ * owner and mode set as far as `out` says, or -1 with the reply in *err and
+ * nothing changed. The caller then removes the quarantined file.
+ *
+ * The copy has no name until it is complete and has its owner and mode, so
+ * avd dying here leaves nothing behind. Filesystems without O_TMPFILE, such as
+ * vfat and NFS, get a file only avd's user can open, under its final name.
+ * Neither ever replaces a file that is already there.
+ *
+ * Called without the inode held, as copying can take long and nothing here
+ * changes the quarantined file. `checked`, if not NULL, is its state when
+ * restore_setid_ok() found set-uid/set-gid safe to give back: it must still be
+ * the same once everything is copied. */
+static int restore_by_copy(int qfd, int pfd, const char *base,
+                           const struct quarantine_meta *meta,
+                           const struct stat *checked,
+                           const struct timespec *start, const char *esc_dest,
+                           struct restore_outcome *out, const char **err) {
+  bool named = false;
+  struct stat st, cur;
+  int cfd, dfd, rc;
+
+  *err = "the file could not be copied back to its original filesystem - it "
+         "is still quarantined, see avd's log";
+
+  /* To sync the directory with: pfd is O_PATH. */
+  dfd = openat(pfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    rc = errno;
+    cfd = -1;
+    goto fail;
+  }
+  cfd = openat(pfd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+  /* The errno for "not supported" depends on the filesystem. */
+  if (cfd < 0) {
+    cfd = openat(pfd, base,
+                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    named = cfd >= 0;
+  }
+  if (cfd < 0) {
+    rc = errno;
+    goto fail;
+  }
+
+  rc = restore_copy_data(qfd, cfd, start);
+  if (rc != 0)
+    goto fail;
+  if (checked && (fstat(qfd, &st) != 0 ||
+                  st.st_ctim.tv_sec != checked->st_ctim.tv_sec ||
+                  st.st_ctim.tv_nsec != checked->st_ctim.tv_nsec)) {
+    rc = ESTALE;
+    goto fail;
+  }
+
+  restore_owner_and_mode(cfd, meta, out);
+  /* On disk before the quarantined file goes. */
+  while ((rc = fsync(cfd)) != 0 && errno == EINTR)
+    ;
+  if (rc != 0) {
+    rc = errno;
+    goto fail;
+  }
+  if (restore_out_of_time(start)) {
+    rc = ETIMEDOUT;
+    goto fail;
+  }
+  if (!named && linkat(cfd, "", pfd, base, AT_EMPTY_PATH) != 0) {
+    rc = errno;
+    goto fail;
+  }
+  named = true;
+  /* The name too. Filesystems that cannot sync a directory say so. */
+  while ((rc = fsync(dfd)) != 0 && errno == EINTR)
+    ;
+  if (rc != 0 && errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) {
+    rc = errno;
+    goto fail;
+  }
+  close(dfd);
+  *err = NULL;
+  return cfd;
+
+fail:
+  /* Only our own file: the directory's owner may have put another there. */
+  if (named && fstat(cfd, &st) == 0 &&
+      fstatat(pfd, base, &cur, AT_SYMLINK_NOFOLLOW) == 0 &&
+      st.st_dev == cur.st_dev && st.st_ino == cur.st_ino)
+    unlinkat(pfd, base, 0);
+  if (cfd >= 0)
+    close(cfd);
+  if (dfd >= 0)
+    close(dfd);
+  if (rc == EEXIST)
+    *err = "original path is occupied - move or remove it first";
+  else if (rc == ESTALE)
+    *err = "the quarantined file changed while it was being checked - it "
+           "is still quarantined, try again";
+  else if (rc == ETIMEDOUT)
+    *err = "copying the file back to its original filesystem took too long - "
+           "it is still quarantined";
+  else
+    fprintf(stderr,
+            "avd: quarantine restore: copying \"%s\" back to its original "
+            "filesystem failed: %s\n",
+            esc_dest, strerror(rc));
+  return -1;
+}
+
 static const char *quarantine_restore(const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
@@ -7365,12 +7515,12 @@ static const char *quarantine_restore(const char *id) {
   char esc_dest[sizeof(dest) * WIRE_ESCAPE_MAX_EXPANSION];
   struct quarantine_meta meta;
   char parent[PATH_MAX];
-  const char *base;
+  const char *base, *err;
   struct stat st, qst;
   struct quarantine_hold hold;
-  struct timespec start, now;
+  struct timespec start;
   struct restore_outcome outcome;
-  bool setid;
+  bool setid, copied = false, left_behind = false;
   int rc;
 
   clock_gettime(CLOCK_MONOTONIC, &start);
@@ -7460,7 +7610,8 @@ static const char *quarantine_restore(const char *id) {
      * RENAME_NOREPLACE makes the kernel refuse (EEXIST) instead, so a
      * concurrent creation can never be overwritten. On failure the file
      * stays at dest (quarantine), its mode untouched, with the entry and
-     * its sidecar in place for manual recovery.
+     * its sidecar in place. If the directory is on another filesystem, the
+     * file is copied there instead (restore_by_copy()).
      *
      * The inode is held from here until the mode is set. */
     if (!quarantine_inode_lock(&hold, &qst, true)) {
@@ -7481,10 +7632,7 @@ static const char *quarantine_restore(const char *id) {
              "is still quarantined, try again";
     }
     /* Last, so that a slow call above counts too. */
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if ((now.tv_sec - start.tv_sec) * 1000000000LL +
-            (now.tv_nsec - start.tv_nsec) >=
-        QUARANTINE_RESTORE_MAX_SECS * 1000000000LL) {
+    if (restore_out_of_time(&start)) {
       quarantine_inode_unlock(&hold);
       close(pfd);
       close(qfd);
@@ -7492,13 +7640,36 @@ static const char *quarantine_restore(const char *id) {
     }
     if (renameat2(AT_FDCWD, dest, pfd, base, RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
+      int cfd;
+
       quarantine_inode_unlock(&hold);
-      close(pfd);
+      if (saved_errno != EXDEV) {
+        close(pfd);
+        close(qfd);
+        if (saved_errno == EEXIST)
+          return "original path is occupied - move or remove it first";
+        fprintf(stderr,
+                "avd: quarantine restore: moving \"%s\" back failed: %s\n",
+                esc_dest, strerror(saved_errno));
+        return "the file could not be moved back - it is still quarantined, "
+               "see avd's log";
+      }
+      cfd = restore_by_copy(qfd, pfd, base, &meta, setid ? &qst : NULL, &start,
+                            esc_dest, &outcome, &err);
       close(qfd);
-      if (saved_errno == EEXIST)
-        return "original path is occupied - move or remove it first";
-      return "rename failed (different filesystem? check "
-             "/var/lib/av-quarantine manually)";
+      if (cfd < 0) {
+        close(pfd);
+        return err;
+      }
+      qfd = cfd;
+      copied = true;
+      if (unlink(dest) != 0 && errno != ENOENT) {
+        left_behind = true;
+        fprintf(stderr,
+                "avd: quarantine restore: \"%s\" was copied back, but "
+                "removing it from quarantine failed: %s\n",
+                esc_dest, strerror(errno));
+      }
     }
     close(pfd);
 
@@ -7512,8 +7683,12 @@ static const char *quarantine_restore(const char *id) {
      * with write access to its parent directory could swap in a symlink
      * after the rename, and those would follow it to a target of the
      * attacker's choosing. The fd always means the inode opened above. */
-    rc = restore_owner_and_mode(qfd, &meta, &outcome);
-    quarantine_inode_unlock(&hold);
+    if (copied) {
+      rc = outcome.chown_errno || outcome.chmod_errno ? -1 : 0;
+    } else {
+      rc = restore_owner_and_mode(qfd, &meta, &outcome);
+      quarantine_inode_unlock(&hold);
+    }
     log_restore_outcome(qfd, &meta, esc_dest, &outcome);
     close(qfd);
     if (rc != 0)
@@ -7526,6 +7701,9 @@ static const char *quarantine_restore(const char *id) {
                  : "file was moved back to its original path, but setting "
                    "its owner failed - see avd's log for the owner to set "
                    "manually";
+    if (left_behind)
+      return "file was copied back to its original path, but is also still "
+             "quarantined - delete the quarantine entry";
   }
 
   unlink(meta_path);
