@@ -7385,6 +7385,8 @@ static int restore_copy_data(int in, int out, const struct timespec *start) {
     }
     pos += n;
     for (ssize_t off = 0; off < n; off += w) {
+      if (restore_out_of_time(start))
+        return ETIMEDOUT;
       w = write(out, buf + off, (size_t)(n - off));
       if (w < 0 && errno == EINTR)
         w = 0;
@@ -7403,11 +7405,23 @@ static bool restore_name_is(int pfd, const char *base, int fd) {
          st.st_dev == cur.st_dev && st.st_ino == cur.st_ino;
 }
 
+/* Makes a copy that a failed restore could not remove useless to others: it
+ * may have its original owner and mode already, set-uid included. Back to
+ * avd's own user first, as any other owner could undo the chmod. Returns 0, or
+ * an errno. */
+static int restore_lock_down(int fd) {
+  int rc = fchown(fd, geteuid(), getegid()) != 0 ? errno : 0;
+
+  if (fchmod(fd, 0) != 0 && rc == 0)
+    rc = errno;
+  return rc;
+}
+
 /* Restores a file whose original directory `pfd` is on another filesystem (or
  * another mount of the same one), where rename() fails with EXDEV, by copying
  * it there. Returns the open copy, in place under the name `base` and with its
  * owner and mode set as far as `out` says, or -1 with the reply in *err and
- * nothing changed. The caller then removes the quarantined file.
+ * the quarantined file unchanged. The caller removes that file on success.
  *
  * The copy has no name until it is complete and has its owner and mode, so
  * avd dying here leaves nothing behind. Filesystems without O_TMPFILE, such as
@@ -7505,6 +7519,18 @@ fail:
   /* Only our own file: the directory's owner may have put another there. */
   if (named && restore_name_is(pfd, base, cfd))
     unlinkat(pfd, base, 0);
+  /* Still somewhere if that owner renamed it or made another link to it. */
+  if (named && (fstat(cfd, &st) != 0 || st.st_nlink != 0)) {
+    int lock_rc = restore_lock_down(cfd);
+
+    fprintf(stderr,
+            "avd: quarantine restore: a copy of \"%s\" may be left on "
+            "its original filesystem, %s%s\n",
+            esc_dest,
+            lock_rc ? "and could not be locked down: "
+                    : "with all its permissions removed",
+            lock_rc ? strerror(lock_rc) : "");
+  }
   if (cfd >= 0)
     close(cfd);
   if (dfd >= 0)

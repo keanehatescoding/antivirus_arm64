@@ -78,6 +78,7 @@ for sym in 'struct quarantine_hold {' \
            'static bool restore_out_of_time(' \
            'static int restore_copy_data(' \
            'static bool restore_name_is(' \
+           'static int restore_lock_down(' \
            'static int restore_by_copy(' \
            'static const char *quarantine_restore(' \
            'static const char *quarantine_delete(' \
@@ -286,7 +287,9 @@ static int spy_linkat(int fd, const char *from, int dfd, const char *to,
 static int write_errno;
 static const char *touch_in_copy;
 static bool slow_copy;
+static int writes;
 static ssize_t spy_write(int fd, const void *buf, size_t n) {
+  writes++;
   if (touch_in_copy) {
     usleep(20000);
     if (chmod(touch_in_copy, 0400) != 0)
@@ -301,13 +304,14 @@ static ssize_t spy_write(int fd, const void *buf, size_t n) {
   return write(fd, buf, n > 1000 ? 1000 : n); /* short writes */
 }
 /* Fails the first fsync() (the copy's), or the second (the directory's), or
- * has somebody remove or replace the copy during the second. */
+ * has somebody remove, replace or rename the copy during the second. */
 static int fsync_fail_at, fsync_errno, fsyncs;
-static const char *lose_copy;
+static const char *lose_copy, *move_copy_to;
 static bool replace_copy;
 static int spy_fsync(int fd) {
   if (fsyncs == 1 && lose_copy) {
-    if (unlink(lose_copy) != 0)
+    if (move_copy_to ? rename(lose_copy, move_copy_to) != 0
+                     : unlink(lose_copy) != 0)
       exit(2);
     if (replace_copy)
       close(open(lose_copy, O_WRONLY | O_CREAT | O_EXCL, 0600));
@@ -395,9 +399,10 @@ static int spy_fchmod(int fd, mode_t mode) {
   return fchmod(fd, drop_setgid ? mode & ~(mode_t)S_ISGID : mode);
 }
 static bool fake_fchown;
-static int unheld_chowns;
+static int unheld_chowns, chowns;
 static int spy_fchown(int fd, uid_t uid, gid_t gid) {
   unheld_chowns += !any_held();
+  chowns++;
   if (fake_fchown)
     return 0;
   if (fchown_errno) {
@@ -810,7 +815,7 @@ int main(int argc, char **argv) {
   {
     enum { OK, OWNER, TAKEN, FULL, NOSYNC, NODIRSYNC, CANTDIRSYNC, LATE,
            CHANGED, STUCK, STUCKOWNER, STUCKMODE, REMOVED, REPLACED,
-           INHERIT, KEEPSACL, NOACLS, N };
+           INHERIT, KEEPSACL, NOACLS, MOVED, MOVEDSWAP, N };
     static const struct {
       const char *reply, *what;
       mode_t mode; /* of the file put back, 0 if there must be none */
@@ -846,9 +851,14 @@ int main(int argc, char **argv) {
         [KEEPSACL] = {"still quarantined", "ACL cannot be removed: refused", 0,
                       true, true},
         [NOACLS] = {"OK", "filesystem has no ACLs: 4755", 04755, false, false},
+        [MOVED] = {"still quarantined", "copy renamed: refused, locked down", 0,
+                   true, true},
+        [MOVEDSWAP] = {"still quarantined",
+                       "  and replaced: that file is left alone", 0, true,
+                       true},
     };
     static char data[200000], back[sizeof(data) + 1];
-    char entry[PATH_MAX], hex[65];
+    char entry[PATH_MAX], moved[PATH_MAX], hex[65];
     struct stat st, st2;
     const char *other = argc > 2 ? argv[2] : NULL;
 
@@ -906,10 +916,14 @@ int main(int argc, char **argv) {
         touch_in_copy = i == CHANGED ? entry : NULL;
         undeletable = i == STUCK || i == STUCKOWNER || i == STUCKMODE ? entry
                                                                       : NULL;
-        lose_copy = i == REMOVED || i == REPLACED ? cur_meta.original_path
-                                                  : NULL;
-        replace_copy = i == REPLACED;
-        linkat_calls = named_copies = fsyncs = 0;
+        lose_copy = i == REMOVED || i == REPLACED || i == MOVED ||
+                            i == MOVEDSWAP
+                        ? cur_meta.original_path
+                        : NULL;
+        replace_copy = i == REPLACED || i == MOVEDSWAP;
+        snprintf(moved, sizeof(moved), "%s/moved", dir);
+        move_copy_to = i == MOVED || i == MOVEDSWAP ? moved : NULL;
+        linkat_calls = named_copies = fsyncs = writes = chowns = 0;
         mode_at_link = 0;
         meta_unlinked = false;
         if (i == TAKEN && kind == 1)
@@ -919,12 +933,12 @@ int main(int argc, char **argv) {
         fchmod_errno = removexattr_errno = 0;
         no_tmpfile = slow_copy = false;
         occupy_link = touch_in_copy = undeletable = take_at_create = NULL;
-        lose_copy = NULL;
+        lose_copy = move_copy_to = NULL;
         restore_max_secs = 600;
 
         there = lstat(cur_meta.original_path, &st) == 0;
         ok = strstr(reply, c[i].reply) != NULL;
-        if (i == TAKEN || i == REPLACED)
+        if (i == TAKEN || i == REPLACED || i == MOVEDSWAP)
           ok = ok && there && st.st_size == 0; /* theirs, left alone */
         else
           ok = ok && there == (c[i].mode != 0);
@@ -941,6 +955,11 @@ int main(int argc, char **argv) {
              meta_unlinked == !c[i].sidecar &&
              (!c[i].entry || (st2.st_mode & 07777) == 0400);
         ok = ok && (unnamed ? named_copies == 0 : linkat_calls == 0);
+        if (i == LATE)
+          ok = ok && writes == 1; /* not the rest of the block either */
+        if (i == MOVED || i == MOVEDSWAP) /* chowned, and then back again */
+          ok = ok && lstat(moved, &st2) == 0 && (st2.st_mode & 07777) == 0 &&
+               chowns == 2 && unlink(moved) == 0;
         if (i == INHERIT)
           ok = ok && removexattr(dir, "system.posix_acl_default") == 0 &&
                getxattr(cur_meta.original_path, "system.posix_acl_access",
