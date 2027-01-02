@@ -4658,6 +4658,14 @@ int main(int argc, char *const argv[]) {
         poweroff_now();
         return 1;
       }
+      if (!strstr(h_out,
+                  "rules and corpora loaded by an unprivileged process")) {
+        outmsg("QEMU_TEST: FAIL: hardened avd did not load its rules in "
+               "the unprivileged loader\n");
+        outmsg("QEMU_TEST: --- avd stdout ---\n%s\n", h_out);
+        poweroff_now();
+        return 1;
+      }
       outmsg("QEMU_TEST: hardened daemon capability check passed\n");
     }
   }

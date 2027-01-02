@@ -3,7 +3,7 @@
 # tests/test_scanproc_harden.sh - the scan-worker hardening (#102,
 # userspace/avd/scanproc_harden.h and its use in avd.c).
 #
-# Five layers, all against the real kernel, nothing mocked:
+# Six layers, all against the real kernel, nothing mocked:
 #   1. the hardening sequence + seccomp filter in a forked child: what a
 #      hardened process can still do works, and each thing it must not be
 #      able to do (open a file, open a socket, exec, kill, a SHARED anonymous
@@ -19,6 +19,8 @@
 #      hardened daemon reports no verdict instead of scanning in-process
 #   4. the daemon's own capabilities (daemon_caps.h), on real threads
 #   5. the daemon's own system call filter: tests/test_daemon_filter.sh
+#   6. the unprivileged process that parses rules and corpora:
+#      tests/test_rule_loader.sh. Layers 2 and 3 load theirs through it too
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -401,10 +403,8 @@ static int stall_main(char **argv, bool gate) {
   int bad = 0;
 
   avd_scan_procs_harden = 1;
-  if (load_rules(argv[1]) != 0)
+  if (rules_load_isolated(argv[1], argv[2], argv[3]) != 0)
     return 2;
-  load_fuzzy_corpus(argv[2]);
-  load_tlsh_corpus(argv[3]);
   signal(SIGTERM, on_term);
   scanproc_exit_on_sup_lost = true;
   scanproc_sup_loss_hold = gate;
@@ -466,10 +466,8 @@ static int gate_main(char **argv) {
   int bad = 0;
 
   avd_scan_procs_harden = 1;
-  if (load_rules(argv[1]) != 0)
+  if (rules_load_isolated(argv[1], argv[2], argv[3]) != 0)
     return 2;
-  load_fuzzy_corpus(argv[2]);
-  load_tlsh_corpus(argv[3]);
   signal(SIGTERM, on_term);
   scanproc_exit_on_sup_lost = true;
   scanproc_sup_loss_hold = true;
@@ -554,10 +552,8 @@ int main(int argc, char **argv) {
   if (is_stall(argc, argv) || is_gatestall(argc, argv))
     return stall_main(argv, is_gatestall(argc, argv));
   avd_scan_procs_harden = 1;
-  if (load_rules(argv[1]) != 0)
+  if (rules_load_isolated(argv[1], argv[2], argv[3]) != 0)
     return 2;
-  load_fuzzy_corpus(argv[2]);
-  load_tlsh_corpus(argv[3]);
   /* Hardening applies to the pool: with no workers every scan would run
    * in-process as root, so avd must refuse to start. */
   bad += check("scanproc_init(0) refuses hardening with no workers",
@@ -1243,6 +1239,10 @@ fi
 # Not about hardening, but this is the script CI runs with avd's libraries
 # installed: a broken rule file must cost avd only that file.
 "$REPO_ROOT/tests/test_rule_errors.sh" || fail "test_rule_errors.sh failed"
+
+# ---------------------------------------------------------------- layer 6
+# The process that parses the rules and corpora (rules_load_isolated()).
+"$REPO_ROOT/tests/test_rule_loader.sh" || fail "test_rule_loader.sh failed"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

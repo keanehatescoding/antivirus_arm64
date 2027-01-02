@@ -6,7 +6,9 @@
  * are root with all of avd's capabilities, so a parser bug is root.
  * sp_harden() is called once in each worker, right after fork and before
  * the first request, and narrows the process to "can read the descriptor it
- * is handed, talk to the daemon, log, and nothing else".
+ * is handed, talk to the daemon, log, and nothing else". The process that
+ * compiles the rules and reads the corpora at start-up uses the same sequence
+ * with a filter of its own (sp_config.loader).
  *
  * Opt-in (AVD_SCAN_PROCS_HARDEN=1, see avd.c) until it has run in the field.
  * Everything fails closed: if any step fails the worker exits, and avd
@@ -51,6 +53,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -94,8 +97,13 @@ struct sp_config {
   uid_t uid;           /* unprivileged identity to become; never 0 */
   gid_t gid;           /* never 0 */
   rlim_t data_limit;   /* RLIMIT_DATA in bytes; 0 = leave alone */
-  int ipc_fd;          /* the worker's socket: the only fd send/recv may use */
+  rlim_t fsize_limit;  /* RLIMIT_FSIZE in bytes; 0 = no file may grow */
+  int ipc_fd;          /* the worker's socket: the only fd send/recv may use.
+                        * For the rule loader, the file it writes to */
   pid_t parent;        /* pid the worker must still be a child of */
+  bool loader;         /* the rule loader (avd.c, rules_load_isolated()): no
+                        * socket I/O, may write ipc_fd and open files for
+                        * reading (YARA's `include`), keeps RLIMIT_NOFILE */
 };
 
 /* ---- seccomp filter ---------------------------------------------------- */
@@ -253,11 +261,25 @@ static inline int sp_emit_mmap_rule(struct sp_prog *p) {
   return 0;
 }
 
-/* Build the worker filter into `p`. Returns 0, or -1 if it does not fit. */
-static inline int sp_seccomp_build(struct sp_prog *p, int ipc_fd) {
-  const int ipc[] = {ipc_fd};
-  const int logfds[] = {1, 2};
-  size_t i, a;
+/* openat: for reading only. args[2] is flags (an int, so the kernel ignores
+ * the high word). Whether the file may be read is then up to its mode: the
+ * loader has no capabilities and no groups left. */
+#define SP_OPEN_FLAGS_OK (O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW)
+
+static inline int sp_emit_open_read_rule(struct sp_prog *p) {
+  if (sp_emit(p, SP_LD_NR) != 0 ||
+      sp_emit(p, SP_JMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_openat, 0, 4)) != 0 ||
+      sp_emit(p, SP_ARG_LO(2)) != 0 ||
+      sp_emit(p, SP_JMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)~SP_OPEN_FLAGS_OK, 0, 1)) != 0 ||
+      sp_emit(p, SP_BPF(BPF_RET | BPF_K, SP_KILL_ACTION)) != 0 ||
+      sp_emit(p, SP_BPF(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)) != 0)
+    return -1;
+  return 0;
+}
+
+/* Start a filter: the architecture check, then sp_allow_nr[]. */
+static inline int sp_seccomp_begin(struct sp_prog *p) {
+  size_t i;
 
   memset(p, 0, sizeof(*p));
   /* the architecture must be the one the numbers below were built for */
@@ -278,18 +300,16 @@ static inline int sp_seccomp_build(struct sp_prog *p, int ipc_fd) {
   for (i = 0; i < sizeof(sp_allow_nr) / sizeof(sp_allow_nr[0]); i++)
     if (sp_emit_allow_jump(p, (uint32_t)sp_allow_nr[i]) != 0)
       return -1;
-  /* socket I/O only on the IPC descriptor; logging only on stdout/stderr */
-  if (sp_emit_fd_rule(p, __NR_recvmsg, ipc, 1) != 0 ||
-      sp_emit_fd_rule(p, __NR_sendmsg, ipc, 1) != 0 ||
-      sp_emit_fd_rule(p, __NR_sendto, ipc, 1) != 0 ||
-      sp_emit_fd_rule(p, __NR_recvfrom, ipc, 1) != 0 ||
-      sp_emit_fd_rule(p, __NR_write, logfds, 2) != 0 ||
-      sp_emit_mmap_rule(p) != 0)
-    return -1;
+  return 0;
+}
+
+/* End a filter: refuse the rest, and land every "allow" jump. */
+static inline int sp_seccomp_end(struct sp_prog *p) {
+  size_t a;
+
   if (sp_emit(p, SP_BPF(BPF_RET | BPF_K, SP_KILL_ACTION)) != 0 ||
       sp_emit(p, SP_BPF(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)) != 0)
     return -1;
-  /* patch every "allow" jump to land on the final RET ALLOW */
   for (a = 0; a < p->njumps; a++) {
     size_t at = p->allow_jumps[a];
     size_t off = (p->n - 1) - at - 1;
@@ -299,6 +319,37 @@ static inline int sp_seccomp_build(struct sp_prog *p, int ipc_fd) {
     p->f[at].jt = (uint8_t)off;
   }
   return 0;
+}
+
+/* Build the worker filter into `p`. Returns 0, or -1 if it does not fit. */
+static inline int sp_seccomp_build(struct sp_prog *p, int ipc_fd) {
+  const int ipc[] = {ipc_fd};
+  const int logfds[] = {1, 2};
+
+  /* socket I/O only on the IPC descriptor; logging only on stdout/stderr */
+  if (sp_seccomp_begin(p) != 0 ||
+      sp_emit_fd_rule(p, __NR_recvmsg, ipc, 1) != 0 ||
+      sp_emit_fd_rule(p, __NR_sendmsg, ipc, 1) != 0 ||
+      sp_emit_fd_rule(p, __NR_sendto, ipc, 1) != 0 ||
+      sp_emit_fd_rule(p, __NR_recvfrom, ipc, 1) != 0 ||
+      sp_emit_fd_rule(p, __NR_write, logfds, 2) != 0 ||
+      sp_emit_mmap_rule(p) != 0)
+    return -1;
+  return sp_seccomp_end(p);
+}
+
+/* The rule loader's filter: no sockets at all, writes to the log and to
+ * `out_fd`, opens for reading. */
+static inline int sp_seccomp_build_loader(struct sp_prog *p, int out_fd) {
+  const int outfds[] = {1, 2, out_fd};
+
+  if (sp_seccomp_begin(p) != 0 ||
+      sp_emit_fd_rule(p, __NR_write, outfds, 3) != 0 ||
+      /* libc's assert() reports with writev(); libyara uses it */
+      sp_emit_fd_rule(p, __NR_writev, outfds, 2) != 0 ||
+      sp_emit_open_read_rule(p) != 0 || sp_emit_mmap_rule(p) != 0)
+    return -1;
+  return sp_seccomp_end(p);
 }
 
 /* ---- the hardening sequence ------------------------------------------- */
@@ -348,6 +399,7 @@ static inline int sp_install_filter(const struct sp_prog *p) {
 static inline int sp_harden(const struct sp_config *c) {
   struct rlimit zero = {0, 0};
   struct rlimit nofile = {32, 32};
+  struct rlimit fsize = {c->fsize_limit, c->fsize_limit};
   struct sp_prog prog;
 
   if (c->uid == 0 || c->gid == 0) {
@@ -363,8 +415,8 @@ static inline int sp_harden(const struct sp_config *c) {
    * sockets and the journal are unaffected.) */
   if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
     return SP_STEP_RLIMIT;
-  if (setrlimit(RLIMIT_CORE, &zero) != 0 || setrlimit(RLIMIT_FSIZE, &zero) != 0 ||
-      setrlimit(RLIMIT_NOFILE, &nofile) != 0)
+  if (setrlimit(RLIMIT_CORE, &zero) != 0 || setrlimit(RLIMIT_FSIZE, &fsize) != 0 ||
+      (!c->loader && setrlimit(RLIMIT_NOFILE, &nofile) != 0))
     return SP_STEP_RLIMIT;
   if (c->data_limit) {
     struct rlimit d = {c->data_limit, c->data_limit};
@@ -409,7 +461,8 @@ static inline int sp_harden(const struct sp_config *c) {
   }
 
   /* 7 */
-  if (sp_seccomp_build(&prog, c->ipc_fd) != 0) {
+  if ((c->loader ? sp_seccomp_build_loader(&prog, c->ipc_fd)
+                 : sp_seccomp_build(&prog, c->ipc_fd)) != 0) {
     errno = E2BIG;
     return SP_STEP_SECCOMP;
   }
