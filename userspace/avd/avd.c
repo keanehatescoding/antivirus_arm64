@@ -737,73 +737,147 @@ nla_put_failure:
   return -1;
 }
 
+/* One rule file found in the rules directory. */
+struct rule_file {
+  char *path;
+  bool skip; /* unreadable, or has compile errors */
+};
+
+static void rule_files_free(struct rule_file *files, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    free(files[i].path);
+  free(files);
+}
+
+/* Lists every *.yar or *.yara file in `dir`, in directory order. Returns 0,
+ * or -1 (reported) with nothing left to free. */
+static int rule_files_list(const char *dir, struct rule_file **files_out,
+                           size_t *n_out) {
+  struct rule_file *files = NULL;
+  size_t n = 0, cap = 0;
+  struct dirent *entry;
+  DIR *d = opendir(dir);
+
+  if (!d) {
+    fprintf(stderr, "avd: could not open rules directory \"%s\": %s\n", dir,
+            strerror(errno));
+    return -1;
+  }
+
+  while ((entry = readdir(d)) != NULL) {
+    size_t len = strlen(entry->d_name);
+    size_t size = strlen(dir) + 1 + len + 1;
+    bool is_yar = len >= 4 && !strcmp(entry->d_name + len - 4, ".yar");
+    bool is_yara = len >= 5 && !strcmp(entry->d_name + len - 5, ".yara");
+    char *path;
+
+    if (!is_yar && !is_yara)
+      continue;
+
+    if (n == cap) {
+      size_t ncap = cap ? cap * 2 : 64;
+      struct rule_file *grown = realloc(files, ncap * sizeof(*files));
+
+      if (!grown)
+        goto oom;
+      files = grown;
+      cap = ncap;
+    }
+    /* Sized to fit, so the path is never cut short: one that is too long
+     * for the kernel fails to open instead of naming another file. */
+    path = malloc(size);
+    if (!path)
+      goto oom;
+    snprintf(path, size, "%s/%s", dir, entry->d_name);
+    files[n++] = (struct rule_file){.path = path};
+  }
+  closedir(d);
+  *files_out = files;
+  *n_out = n;
+  return 0;
+
+oom:
+  fprintf(stderr, "avd: out of memory listing rules directory \"%s\"\n", dir);
+  closedir(d);
+  rule_files_free(files, n);
+  return -1;
+}
+
 /*
  * Loads every *.yar or *.yara file in `dir`, compiles them together, and
  * stores the result in compiled_rules. Continues past individual file
  * compile errors (reporting them) rather than failing the whole daemon
  * over one bad rule file - a malformed rule shouldn't take detection
  * offline entirely.
+ *
+ * A YR_COMPILER is unusable once a file has had errors: the next
+ * yr_compiler_add_file() or yr_compiler_get_rules() on it fails an assert()
+ * inside libyara and aborts avd. So a bad file is marked, and the others are
+ * compiled again from the start with a new compiler. Every restart marks one
+ * more file, so this ends. Compiling each file on its own first would be
+ * simpler but wrong: a rule may refer to a rule in another file.
  */
 static int load_rules(const char *dir) {
   YR_COMPILER *compiler = NULL;
-  DIR *d;
-  struct dirent *entry;
+  struct rule_file *files = NULL;
+  size_t n_files = 0, i;
   int loaded = 0;
   int total_errors = 0;
+  int ret = -1;
 
   if (yr_initialize() != ERROR_SUCCESS) {
     fprintf(stderr, "avd: yr_initialize failed\n");
     return -1;
   }
 
+  if (rule_files_list(dir, &files, &n_files) != 0) {
+    yr_finalize();
+    return -1;
+  }
+
+restart:
   if (yr_compiler_create(&compiler) != ERROR_SUCCESS) {
     fprintf(stderr, "avd: yr_compiler_create failed\n");
-    yr_finalize();
-    return -1;
+    compiler = NULL;
+    goto out;
   }
 
-  d = opendir(dir);
-  if (!d) {
-    fprintf(stderr, "avd: could not open rules directory \"%s\": %s\n", dir,
-            strerror(errno));
-    yr_compiler_destroy(compiler);
-    yr_finalize();
-    return -1;
-  }
-
-  while ((entry = readdir(d)) != NULL) {
-    char filepath[PATH_MAX];
-    size_t len = strlen(entry->d_name);
+  for (i = 0; i < n_files; i++) {
     FILE *fp;
     int errors;
-    bool is_yar = len >= 4 && !strcmp(entry->d_name + len - 4, ".yar");
-    bool is_yara = len >= 5 && !strcmp(entry->d_name + len - 5, ".yara");
 
-    if (!is_yar && !is_yara)
+    if (files[i].skip)
       continue;
 
-    snprintf(filepath, sizeof(filepath), "%s/%s", dir, entry->d_name);
-
-    fp = fopen(filepath, "r");
+    fp = fopen(files[i].path, "r");
     if (!fp) {
-      fprintf(stderr, "avd: could not open rule file %s: %s\n", filepath,
+      fprintf(stderr, "avd: could not open rule file %s: %s\n", files[i].path,
               strerror(errno));
+      files[i].skip = true;
       continue;
     }
 
-    errors = yr_compiler_add_file(compiler, fp, NULL, filepath);
+    errors = yr_compiler_add_file(compiler, fp, NULL, files[i].path);
     fclose(fp);
 
     if (errors > 0) {
       fprintf(stderr, "avd: %d error(s) compiling %s - skipping\n", errors,
-              filepath);
+              files[i].path);
       total_errors += errors;
-    } else {
-      printf("avd: loaded rules from %s\n", filepath);
-      loaded++;
+      files[i].skip = true;
+      yr_compiler_destroy(compiler);
+      compiler = NULL;
+      goto restart;
     }
   }
-  closedir(d);
+
+  /* Only now is it certain which files are in. */
+  for (i = 0; i < n_files; i++) {
+    if (files[i].skip)
+      continue;
+    printf("avd: loaded rules from %s\n", files[i].path);
+    loaded++;
+  }
 
   if (loaded == 0)
     fprintf(stderr,
@@ -818,13 +892,17 @@ static int load_rules(const char *dir) {
 
   if (yr_compiler_get_rules(compiler, &compiled_rules) != ERROR_SUCCESS) {
     fprintf(stderr, "avd: yr_compiler_get_rules failed\n");
-    yr_compiler_destroy(compiler);
-    yr_finalize();
-    return -1;
+    goto out;
   }
+  ret = 0; /* rules are now owned by compiled_rules */
 
-  yr_compiler_destroy(compiler); /* rules are now owned by compiled_rules */
-  return 0;
+out:
+  if (compiler)
+    yr_compiler_destroy(compiler);
+  rule_files_free(files, n_files);
+  if (ret != 0)
+    yr_finalize();
+  return ret;
 }
 
 /*

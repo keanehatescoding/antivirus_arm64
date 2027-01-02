@@ -1240,6 +1240,10 @@ fi
 # own because most of it needs neither root nor avd's libraries.
 "$REPO_ROOT/tests/test_daemon_filter.sh" || fail "test_daemon_filter.sh failed"
 
+# Not about hardening, but this is the script CI runs with avd's libraries
+# installed: a broken rule file must cost avd only that file.
+"$REPO_ROOT/tests/test_rule_errors.sh" || fail "test_rule_errors.sh failed"
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "scanproc hardening: all checks passed"
