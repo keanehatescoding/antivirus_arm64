@@ -112,12 +112,14 @@ else
     cat "$BUILD_DIR/verify"
 fi
 
-# Prints the system calls of an item, following groups.
+# Prints the system calls of an item, following groups. systemd 255 puts a
+# colour reset before the name of a group, also when this is not a terminal.
 expand() {
-    local item
+    local item esc=$'\033'
     case "$1" in
     @*)
         systemd-analyze syscall-filter "$1" 2> /dev/null |
+            sed "s/$esc\[[0-9;]*m//g" |
             sed -n 's/^ \{1,\}\([@a-z0-9_-]\{1,\}\)$/\1/p' > "$BUILD_DIR/group$1"
         while read -r item; do expand "$item"; done < "$BUILD_DIR/group$1"
         ;;
