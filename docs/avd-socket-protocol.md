@@ -126,9 +126,11 @@ If the original directory is on another filesystem than the quarantine directory
 (or another mount of the same one), the file is copied back and then removed
 from quarantine. The copy gets its name only once it is complete and has its
 owner and mode, except on filesystems without `O_TMPFILE`, such as vfat and NFS:
-there, if avd is killed while copying, a partial file that only root can open
-stays at the original path. The entry is still quarantined, so delete the
-partial file and restore again. Copying has to finish within the same 25 s, or
+there, if avd is killed while copying, a partial file stays at the original
+path. Only root can open it, except on filesystems that store no modes, such as
+vfat: there the mount options decide, so others may be able to read and run it,
+also while it is being copied. The entry is still quarantined, so delete the
+partial file promptly and restore again. Copying has to finish within the same 25 s, or
 the reply is `ERR copying the file back to its original filesystem took too long
 - it is still quarantined`. `ERR file was copied back to its original path, but
 is also still quarantined ...` means that the file is back and only the entry is

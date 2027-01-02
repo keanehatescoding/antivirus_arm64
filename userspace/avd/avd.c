@@ -7425,8 +7425,10 @@ static int restore_lock_down(int fd) {
  *
  * The copy has no name until it is complete and has its owner and mode, so
  * avd dying here leaves nothing behind. Filesystems without O_TMPFILE, such as
- * vfat and NFS, get a file only avd's user can open, under its final name.
- * Neither ever replaces a file that is already there.
+ * vfat and NFS, get a file with mode 0600 under its final name. vfat and others
+ * that store no modes ignore that: the mount options say who can open it, as
+ * they do for the restored file. Neither ever replaces a file that is already
+ * there.
  *
  * Called without the inode held, as copying can take long and nothing here
  * changes the quarantined file. `checked`, if not NULL, is its state when
@@ -7516,7 +7518,9 @@ static int restore_by_copy(int qfd, int pfd, const char *base,
   return cfd;
 
 fail:
-  /* Only our own file: the directory's owner may have put another there. */
+  /* Only our own file: the directory's owner may have put another there. One
+   * put there between the check and the unlink would be lost, as no call
+   * unlinks a name only if it is still a given inode. */
   if (named && restore_name_is(pfd, base, cfd))
     unlinkat(pfd, base, 0);
   /* Still somewhere if that owner renamed it or made another link to it. */
