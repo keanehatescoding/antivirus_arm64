@@ -589,7 +589,7 @@ fprintf(stderr, "avd: fstat(\"%s\") before YARA scan failed: %s - " "failing ope
 fprintf(stderr, "avd: skipping YARA scan - file is %lld bytes, over the %d cap\n", (long long)yara_st.st_size, MAX_FUZZY_TLSH_FILE_SIZE); => out->incomplete = true;
 fprintf(stderr, "avd: YARA snapshot budget exhausted - " "skipping YARA scan of \"%s\" (%zu bytes), failing open\n", path, scan_len); => out->incomplete = true;
 fprintf(stderr, "avd: malloc(%zu) for YARA scan of \"%s\" failed - " "failing open\n", scan_len, path); => out->incomplete = true;
-if (fstat(fd, &yara_st) != 0 || yara_st.st_size != 0) => out->incomplete = true;
+if (scan_fstat(fd, &yara_st) != 0 || yara_st.st_size != 0) => out->incomplete = true;
 fprintf(stderr, "avd: yr_rules_scan_mem(\"%s\") failed: error %d\n", path, ret); => out->incomplete = true;
 fprintf(stderr, "avd: YARA scan of \"%s\" raced a file change " "(scanned %zu of %zu bytes) - marking incomplete\n", path, total, scan_len); => out->incomplete = true;
 fprintf(stderr, "avd: fuzzy hash of \"%s\" failed\n", path); => out->incomplete = true;
