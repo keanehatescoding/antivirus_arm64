@@ -759,8 +759,9 @@ static void rule_files_free(struct rule_file *files, size_t n) {
 
 /* Lists every *.yar or *.yara file in `dir`, in directory order. With
  * `open_now` also opens each one, for a caller that is about to give up the
- * right to (see rules_loader_main()); no content is read. A file that cannot
- * be opened is reported and left out, as rules_compile() does, but running
+ * right to (see rules_loader_main()); no content is read. Only a regular
+ * file will do then, since rules_compile() may have to read it twice. A file
+ * that cannot be opened is reported and left out, as there, but running
  * out of descriptors is an error: that would drop good rules without a
  * reason the operator could see in the file. Returns 0, or -1 (reported)
  * with nothing left to free. */
@@ -804,7 +805,10 @@ static int rule_files_list(const char *dir, bool open_now,
       goto oom;
     snprintf(path, size, "%s/%s", dir, entry->d_name);
     if (open_now) {
-      fd = open(path, O_RDONLY | O_CLOEXEC);
+      struct stat st;
+
+      /* O_NONBLOCK: a FIFO without a writer must not hold up the open(). */
+      fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
       if (fd < 0) {
         bool none_left = errno == EMFILE || errno == ENFILE;
 
@@ -813,6 +817,13 @@ static int rule_files_list(const char *dir, bool open_now,
         free(path);
         if (none_left)
           goto fail;
+        continue;
+      }
+      if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "avd: rule file %s is not a regular file - skipping\n",
+                path);
+        close(fd);
+        free(path);
         continue;
       }
     }
@@ -858,6 +869,7 @@ restart:
 
   for (i = 0; i < n; i++) {
     int fd = files[i].fd;
+    FILE *fp = NULL;
     int errors;
 
     if (files[i].skip)
@@ -866,17 +878,22 @@ restart:
     /* A descriptor from rule_files_list() stays open: a restart reads it
      * again, and may no longer be allowed to open the file. */
     if (fd < 0)
-      fd = open(files[i].path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || (fd == files[i].fd && lseek(fd, 0, SEEK_SET) != 0)) {
+      fp = fopen(files[i].path, "re");
+    if (fd < 0 ? !fp : lseek(fd, 0, SEEK_SET) != 0) {
       fprintf(stderr, "avd: could not open rule file %s: %s\n", files[i].path,
               strerror(errno));
       files[i].skip = true;
       continue;
     }
 
-    errors = yr_compiler_add_fd(compiler, fd, NULL, files[i].path);
-    if (fd != files[i].fd)
-      close(fd);
+    /* yr_compiler_add_fd() takes a file's size from fstat(), so it would
+     * find nothing in a FIFO. */
+    if (fp) {
+      errors = yr_compiler_add_file(compiler, fp, NULL, files[i].path);
+      fclose(fp);
+    } else {
+      errors = yr_compiler_add_fd(compiler, fd, NULL, files[i].path);
+    }
 
     if (errors > 0) {
       fprintf(stderr, "avd: %d error(s) compiling %s - skipping\n", errors,

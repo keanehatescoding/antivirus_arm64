@@ -559,6 +559,20 @@ else
     tail -5 "$BUILD_DIR/out"
 fi
 
+# Nobody writes to this one, so waiting for it would end in the time limit.
+mkdir -m 0755 "$BUILD_DIR/pipe"
+mkfifo "$BUILD_DIR/pipe/pipe.yar"
+echo 'rule Plain { condition: false }' > "$BUILD_DIR/pipe/plain.yar"
+load "$BUILD_DIR/pipe"
+if [ "$RC" -eq 0 ] && grep -q "pipe/pipe.yar is not a regular file" "$BUILD_DIR/out" &&
+   ! grep -q "loaded rules from .*/pipe.yar" "$BUILD_DIR/out" &&
+   grep -q "loaded rules from .*/plain.yar" "$BUILD_DIR/out"; then
+    pass "a named pipe among the rule files is reported and skipped"
+else
+    fail "a named pipe among the rule files: status $RC"
+    tail -5 "$BUILD_DIR/out"
+fi
+
 # Short of descriptors avd must not start with less than it was given. Where
 # exactly it runs out depends on the libraries, so try a range of limits.
 STARTED=0 REFUSED=0 PARTIAL=""

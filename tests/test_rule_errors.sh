@@ -99,6 +99,13 @@ newdir none
 good a.yar A; good b.yara B; echo "rule Not {" > "$DIR/notes.txt"
 load "only good files: all loaded, other file names ignored" "A B"
 
+# Not hardened, avd reads a rule file as a stream, so a named pipe works.
+newdir pipe
+good a.yar A; mkfifo "$DIR/p.yar"
+timeout 20 bash -c 'echo "rule Piped { condition: false }" > "$1"' _ "$DIR/p.yar" &
+load "a named pipe with a writer is read like a file" "A Piped"
+wait "$!"
+
 # Directory order is up to the file system, so put a broken file between
 # many good ones, wherever they land.
 newdir one

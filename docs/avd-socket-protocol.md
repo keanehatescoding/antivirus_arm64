@@ -398,7 +398,8 @@ it gets there.
     or if a worker cannot load the result. What to know before turning it
     on: a file named by a YARA `include` is opened while compiling, when
     root is already gone, so it must be readable by `AVD_SCAN_PROCS_USER`;
-    and each worker holds its own copy of the rules, which were shared
+    a rule file must be a regular file, so a named pipe is skipped; and
+    each worker holds its own copy of the rules, which were shared
     before, so a large rule set costs its size once per worker. What it
     does not do: a rule file that takes over the loader decides what the
     workers load, so it can falsify verdicts and attack the workers, but
