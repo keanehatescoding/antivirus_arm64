@@ -573,15 +573,8 @@ static int wait_for_exit(pid_t pid, int timeout_ms, int *exit_code,
 }
 
 /* Drains whatever avd left on the pipe. Every caller must have reaped
- * avd first, and that ordering is load-bearing: avd never calls
- * setvbuf() or fflush(), so its stdout is fully buffered the moment it
- * is a pipe rather than a tty, and the lines this asserts on do not
- * leave its buffer until exit flushes them. Reading earlier would see
- * nothing and prove nothing.
- *
- * This is also why readiness below is polled by behaviour instead of
- * by watching for the "gate active" line: that line is sitting in
- * avd's buffer for as long as it would be useful.
+ * avd first: this reads up to EOF, which needs every copy of the write
+ * end closed, and only then is the output complete.
  *
  * The poll() timeout is not how that ordering is enforced - stop_avd()
  * is - but it bounds the damage if some future branch forgets. This
@@ -3643,9 +3636,8 @@ int main(int argc, char *const argv[]) {
     close(pipefd[1]);
 
     /* Readiness is polled by behaviour rather than by watching for
-     * avd's "gate active" line, because that line is block-buffered
-     * inside avd for as long as it would be useful (drain_pipe() has
-     * the detail). Re-staging the file every iteration is not
+     * avd's "gate active" line: the pipe is only read once avd is gone
+     * (see drain_pipe()). Re-staging the file every iteration is not
      * belt-and-braces: a conviction quarantines it, so the file is
      * gone after the first attempt that avd actually scans. */
     while (waited < deadline_ms) {
@@ -3732,12 +3724,9 @@ int main(int argc, char *const argv[]) {
       outmsg("QEMU_TEST: FAIL: avd did not exit within 15s of SIGTERM and "
              "had to be SIGKILLed - the gate's shutdown path is stuck, "
              "which is the state that strands suspended execs\n");
-      /* Expect this to be empty, and do not read that as a broken
-       * drain: avd never flushes, so a SIGKILLed avd takes its whole
-       * block-buffered stdout with it. Its stderr is on the console
-       * above, which is where a stuck shutdown actually shows itself. */
-      outmsg("QEMU_TEST: --- avd stdout (empty if SIGKILLed - see "
-             "stderr on the console above) ---\n%s\n",
+      /* A stuck shutdown shows itself on stderr, on the console above. */
+      outmsg("QEMU_TEST: --- avd stdout (stderr is on the console "
+             "above) ---\n%s\n",
              drain_pipe(pipefd[0]));
       poweroff_now();
       return 1;

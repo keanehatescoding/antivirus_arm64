@@ -285,7 +285,10 @@ it gets there.
   (`INCOMPLETE`). Clients must accept an empty fourth field and not read
   it as a malformed row; `avctl` prints `sha256: (not computed)`.
 - **`AVD_SCAN_PROCS=N` (default `0`, off; maximum `64`) moves the
-  analysis into `N` forked worker processes.** One pool serves every
+  analysis into `N` forked worker processes.** The defaults given here are
+  avd's own, for when it is started by hand. The shipped
+  `packaging/avd.service` turns this on: 16 workers, hardened (see *Under
+  the shipped unit* below). One pool serves every
   scan path: kernel-triggered scans (`AVD_SCAN_THREADS` threads), the
   fanotify exec gate (`AVD_FANOTIFY_THREADS` threads) and control-socket
   `SCAN` (up to `AVD_CONTROL_MAX_SCAN_CONNS`, 4, at once). A caller
@@ -323,11 +326,11 @@ it gets there.
     busy worker) but report no verdict at once, so the exec is denied and
     the gate keeps reading events - an event the kernel queue cannot hold
     would otherwise go through undecided. Known
-    limits: the supervisor (below) stays root, but it only forks workers
+    limits: the supervisor (below) stays uid 0, but it only forks workers
     on request from the daemon and parses no files; a compromised worker can forge log lines on stdout/stderr
     (and when those are regular files `RLIMIT_FSIZE=0` makes worker log
     writes fail, so the logs are dropped); a compromised worker can `stat`
-    paths that `nobody` may search, because the filter cannot see the path
+    paths that the scan user may search, because the filter cannot see the path
     given to `newfstatat`/`statx`.
   - *The hardened daemon keeps only the capabilities it uses.* With
     `AVD_SCAN_PROCS_HARDEN=1` avd itself stays uid 0 but reduces its
@@ -348,8 +351,9 @@ it gets there.
     start) is up; the startup log says `capabilities reduced to 0x8103f`.
     avd refuses to start if it could not do this later: it needs
     `CAP_SETPCAP` unless the service manager's bounding set is already
-    within those eight. The supervisor is forked earlier and keeps full
-    root, since it must change each worker's uid. What this does not do:
+    within those eight. The supervisor is forked earlier and keeps every
+    capability avd was started with, since it must change each worker's
+    uid. What this does not do:
     the remaining capabilities still let avd read and replace any file,
     so a compromised daemon can still plant something that root later
     runs and is still close to root. `CAP_SYS_PTRACE` also lets it trace,
@@ -485,7 +489,33 @@ it gets there.
     again, not killed as faulty: up to 30 probes, one second apart, so 30 s
     or more if the probes themselves are slow. Needs Linux 5.3+
     (`pidfd_open`).
-  - *Before you set `AVD_SCAN_PROCS_HARDEN=1`.* Hardening isolates the
+  - *Under the shipped unit.* `packaging/avd.service` sets
+    `AVD_SCAN_PROCS=16`, `AVD_SCAN_PROCS_HARDEN=1` and
+    `AVD_SCAN_PROCS_USER=nobody`. The unit also limits every process of
+    the service, the supervisor included, in two ways.
+    `CapabilityBoundingSet=` has the eight capabilities above plus
+    `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_SYS_ADMIN`, which
+    start-up, the supervisor and the exec gate need, so none of them can
+    load a kernel module, for example. `SystemCallFilter=` covers start-up
+    and the supervisor, which avd's own filters do not; a call outside it
+    kills the process with `SIGSYS`, and `AVD_DAEMON_SECCOMP=log` does not
+    change that. Each worker holds its own copy of the rules, so a large
+    rule set of your own costs its size 16 times; `AVD_SCAN_PROCS` can be
+    lowered with `systemctl edit avd.service`, at the price of scans
+    waiting for a worker. To go back to scanning in avd, as root, set
+    `Environment=AVD_SCAN_PROCS=0 AVD_SCAN_PROCS_HARDEN=0` the same way.
+  - *A user of its own for the workers.* Other services may run as `nobody`
+    too, and processes of one user may kill each other, so one that was
+    taken over could stop workers and leave scans without a verdict. To
+    rule that out, create a system user, for example with `useradd -r -s
+    /usr/sbin/nologin hyprav-scan`, and set
+    `Environment=AVD_SCAN_PROCS_USER=hyprav-scan` with `systemctl edit
+    avd.service`. Create it while `av.ko` is not loaded: creating a user
+    rewrites `/etc/passwd` and `/etc/shadow`, and the module kills programs
+    that do that. This is also why the packages do not create one: an
+    upgrade on a protected system would fail to, and avd does not start if
+    the user is missing.
+  - *What `AVD_SCAN_PROCS_HARDEN=1` changes for you.* Hardening isolates the
     parsers; it does not by itself block anything. A scan that gets no
     worker in time ends with no verdict, where unhardened mode could still
     have scanned the file in the daemon. What happens to that exec is

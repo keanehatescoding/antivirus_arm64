@@ -3473,10 +3473,6 @@ static void scanproc_child_main(int sfd, pid_t parent,
   sigaction(SIGINT, &sa, NULL);
   sigaction(SIGTERM, &sa, NULL);
 
-  /* stdout may be a pipe (journald): line-buffer so scan logs appear
-   * promptly and are not lost if this process is killed. */
-  setvbuf(stdout, NULL, _IOLBF, 0);
-
   scanproc_child_sfd = sfd;
   scanproc_child_mode = true;
 
@@ -4144,7 +4140,6 @@ static void rules_loader_main(int out, const char *rules_dir,
     _exit(1);
   prctl(PR_SET_NAME, "avd-rules");
   scanproc_close_other_fds(out);
-  setvbuf(stdout, NULL, _IOLBF, 0);
 
   /* Every rule file is open at once. The corpora go first: short of
    * descriptors, it is then the rule files that fail, which stops avd,
@@ -6560,9 +6555,6 @@ static int fanexec_init(void) {
       continue;
     }
     printf("avd: fanotify exec gate watching mount \"%s\"\n", tok);
-    /* stdout is block-buffered under systemd; the documented restart check
-     * looks for this line in the log. */
-    fflush(stdout);
     marked++;
   }
   free(marks);
@@ -8252,6 +8244,13 @@ int main(int argc, char **argv) {
   const char *rules_dir = DEFAULT_RULES_DIR;
   const char *corpus_file = DEFAULT_CORPUS_FILE;
   const char *tlsh_corpus_file = DEFAULT_TLSH_CORPUS_FILE;
+
+  /* Under systemd stdout is a socket, which stdio block-buffers: line-buffer
+   * it, so that a log line appears when it is written and is not lost if the
+   * process is killed. Here, before any output and any fork(), for the rule
+   * loader and the scan workers too: once stdout has been written to, glibc
+   * goes on filling its old buffer (4 KiB) before the new mode counts. */
+  setvbuf(stdout, NULL, _IOLBF, 0);
 
   if (argc > 1)
     rules_dir = argv[1];

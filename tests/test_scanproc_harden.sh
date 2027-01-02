@@ -21,6 +21,7 @@
 #   5. the daemon's own system call filter: tests/test_daemon_filter.sh
 #   6. the unprivileged process that parses rules and corpora:
 #      tests/test_rule_loader.sh. Layers 2 and 3 load theirs through it too
+#   7. the shipped unit's limits against what avd needs: tests/test_avd_unit.sh
 # The filter is built from the host's own __NR_* numbers, so on an aarch64
 # runner this checks the aarch64 filter, which is the one that ships.
 #
@@ -1243,6 +1244,10 @@ fi
 # ---------------------------------------------------------------- layer 6
 # The process that parses the rules and corpora (rules_load_isolated()).
 "$REPO_ROOT/tests/test_rule_loader.sh" || fail "test_rule_loader.sh failed"
+
+# ---------------------------------------------------------------- layer 7
+# packaging/avd.service: its capabilities and system calls fit the above.
+"$REPO_ROOT/tests/test_avd_unit.sh" || fail "test_avd_unit.sh failed"
 
 echo
 if [ "$FAIL" -eq 0 ]; then
