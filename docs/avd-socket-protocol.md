@@ -122,6 +122,18 @@ Meanwhile a scan that finds the same file malicious still reports it, but waits
 only briefly for the restore and then leaves the file unquarantined, and avd
 logs that.
 
+If the original directory is on another filesystem than the quarantine directory
+(or another mount of the same one), the file is copied back and then removed
+from quarantine. The copy gets its name only once it is complete and has its
+owner and mode, except on filesystems without `O_TMPFILE`, such as vfat and NFS:
+there, if avd is killed while copying, a partial file that only root can open
+stays at the original path. The entry is still quarantined, so delete the
+partial file and restore again. Copying has to finish within the same 25 s, or
+the reply is `ERR copying the file back to its original filesystem took too long
+- it is still quarantined`. `ERR file was copied back to its original path, but
+is also still quarantined ...` means that the file is back and only the entry is
+left to delete.
+
 If the reply is `ERR file was moved back to its original path, but setting its
 mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
 from the metadata file, which may have set-uid/set-gid bits that avd withheld.
