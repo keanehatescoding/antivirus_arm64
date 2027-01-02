@@ -62,5 +62,8 @@ override_dh_fixperms:
 # install shouldn't silently turn that on. Debian's dh_installsystemd
 # defaults to enable+start, so override that default explicitly rather
 # than relying on it happening to match. daemon-reload still runs.
+# --restart-after-upgrade: with --no-start alone, debhelper stops avd before
+# an upgrade and nothing starts it again. This leaves it running during the
+# upgrade and then restarts it, but only if it was running (try-restart).
 override_dh_installsystemd:
-	dh_installsystemd --no-enable --no-start
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade
