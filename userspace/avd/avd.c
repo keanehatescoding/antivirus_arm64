@@ -7394,6 +7394,15 @@ static int restore_copy_data(int in, int out, const struct timespec *start) {
   }
 }
 
+/* True if `base` in `pfd` is the file open as `fd`. */
+static bool restore_name_is(int pfd, const char *base, int fd) {
+  struct stat st, cur;
+
+  return fstat(fd, &st) == 0 &&
+         fstatat(pfd, base, &cur, AT_SYMLINK_NOFOLLOW) == 0 &&
+         st.st_dev == cur.st_dev && st.st_ino == cur.st_ino;
+}
+
 /* Restores a file whose original directory `pfd` is on another filesystem (or
  * another mount of the same one), where rename() fails with EXDEV, by copying
  * it there. Returns the open copy, in place under the name `base` and with its
@@ -7415,7 +7424,7 @@ static int restore_by_copy(int qfd, int pfd, const char *base,
                            const struct timespec *start, const char *esc_dest,
                            struct restore_outcome *out, const char **err) {
   bool named = false;
-  struct stat st, cur;
+  struct stat st;
   int cfd, dfd, rc;
 
   *err = "the file could not be copied back to its original filesystem - it "
@@ -7474,15 +7483,19 @@ static int restore_by_copy(int qfd, int pfd, const char *base,
     rc = errno;
     goto fail;
   }
+  /* The directory's owner may have removed or replaced the copy since it got
+   * its name. The quarantined file is then the only one left. */
+  if (!restore_name_is(pfd, base, cfd)) {
+    rc = ENOENT;
+    goto fail;
+  }
   close(dfd);
   *err = NULL;
   return cfd;
 
 fail:
   /* Only our own file: the directory's owner may have put another there. */
-  if (named && fstat(cfd, &st) == 0 &&
-      fstatat(pfd, base, &cur, AT_SYMLINK_NOFOLLOW) == 0 &&
-      st.st_dev == cur.st_dev && st.st_ino == cur.st_ino)
+  if (named && restore_name_is(pfd, base, cfd))
     unlinkat(pfd, base, 0);
   if (cfd >= 0)
     close(cfd);

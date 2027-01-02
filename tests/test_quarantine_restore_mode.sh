@@ -77,6 +77,7 @@ for sym in 'struct quarantine_hold {' \
            'static bool restore_setid_ok(' \
            'static bool restore_out_of_time(' \
            'static int restore_copy_data(' \
+           'static bool restore_name_is(' \
            'static int restore_by_copy(' \
            'static const char *quarantine_restore(' \
            'static const char *quarantine_delete(' \
@@ -298,9 +299,18 @@ static ssize_t spy_write(int fd, const void *buf, size_t n) {
   }
   return write(fd, buf, n > 1000 ? 1000 : n); /* short writes */
 }
-/* Fails the first fsync() (the copy's), or the second (the directory's). */
+/* Fails the first fsync() (the copy's), or the second (the directory's), or
+ * has somebody remove or replace the copy during the second. */
 static int fsync_fail_at, fsync_errno, fsyncs;
+static const char *lose_copy;
+static bool replace_copy;
 static int spy_fsync(int fd) {
+  if (fsyncs == 1 && lose_copy) {
+    if (unlink(lose_copy) != 0)
+      exit(2);
+    if (replace_copy)
+      close(open(lose_copy, O_WRONLY | O_CREAT | O_EXCL, 0600));
+  }
   if (++fsyncs == fsync_fail_at) {
     errno = fsync_errno;
     return -1;
@@ -774,7 +784,7 @@ int main(int argc, char **argv) {
    * without O_TMPFILE there, then a real one if there is one to use. */
   {
     enum { OK, OWNER, TAKEN, FULL, NOSYNC, NODIRSYNC, CANTDIRSYNC, LATE,
-           CHANGED, STUCK, N };
+           CHANGED, STUCK, REMOVED, REPLACED, N };
     static const struct {
       const char *reply, *what;
       mode_t mode; /* of the file put back, 0 if there must be none */
@@ -795,6 +805,10 @@ int main(int argc, char **argv) {
                      true},
         [STUCK] = {"also still quarantined", "entry cannot be removed: 4755",
                    04755, true, true},
+        [REMOVED] = {"still quarantined", "copy removed: refused", 0, true,
+                     true},
+        [REPLACED] = {"still quarantined", "copy replaced: refused", 0, true,
+                      true},
     };
     static char data[200000], back[sizeof(data) + 1];
     char entry[PATH_MAX], hex[65];
@@ -808,10 +822,19 @@ int main(int argc, char **argv) {
     for (int kind = 0; kind < (other ? 3 : 2); kind++) {
       static const char *const kinds[] = {"other filesystem", "no O_TMPFILE",
                                           "real other filesystem"};
+      bool unnamed; /* the copy gets its name only once it is complete */
 
       if (kind == 2)
         snprintf(cur_meta.original_path, sizeof(cur_meta.original_path),
                  "%s/orig", other);
+      fd = open(kind == 2 ? other : dir, O_TMPFILE | O_WRONLY, 0600);
+      unnamed = kind != 1 && fd >= 0;
+      if (fd >= 0)
+        close(fd);
+      if (kind == 0 && !unnamed) {
+        printf("  SKIP: %s: %s has no O_TMPFILE\n", kinds[kind], dir);
+        continue;
+      }
       for (int i = 0; i < (kind == 2 ? 1 : N); i++) {
         bool ok, there;
 
@@ -838,6 +861,9 @@ int main(int argc, char **argv) {
         slow_copy = i == LATE;
         touch_in_copy = i == CHANGED ? entry : NULL;
         undeletable = i == STUCK ? entry : NULL;
+        lose_copy = i == REMOVED || i == REPLACED ? cur_meta.original_path
+                                                  : NULL;
+        replace_copy = i == REPLACED;
         linkat_calls = named_copies = fsyncs = 0;
         mode_at_link = 0;
         meta_unlinked = false;
@@ -847,11 +873,12 @@ int main(int argc, char **argv) {
         rename_errno = fchown_errno = write_errno = fsync_fail_at = 0;
         no_tmpfile = slow_copy = false;
         occupy_link = touch_in_copy = undeletable = take_at_create = NULL;
+        lose_copy = NULL;
         restore_max_secs = 600;
 
         there = lstat(cur_meta.original_path, &st) == 0;
         ok = strstr(reply, c[i].reply) != NULL;
-        if (i == TAKEN)
+        if (i == TAKEN || i == REPLACED)
           ok = ok && there && st.st_size == 0; /* theirs, left alone */
         else
           ok = ok && there == (c[i].mode != 0);
@@ -862,12 +889,12 @@ int main(int argc, char **argv) {
                memcmp(back, data, sizeof(data)) == 0;
           if (fd >= 0)
             close(fd);
-          ok = ok && (kind == 1 || mode_at_link == c[i].mode);
+          ok = ok && (!unnamed || mode_at_link == c[i].mode);
         }
         ok = ok && (lstat(entry, &st2) == 0) == c[i].entry &&
              meta_unlinked == !c[i].sidecar &&
              (!c[i].entry || (st2.st_mode & 07777) == 0400);
-        ok = ok && (kind == 1 ? linkat_calls == 0 : named_copies == 0);
+        ok = ok && (unnamed ? named_copies == 0 : linkat_calls == 0);
         snprintf(what, sizeof(what), "%s: %s", kinds[kind], c[i].what);
         check(ok && !quarantine_holds && !quarantine_claims, what);
       }
